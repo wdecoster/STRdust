@@ -274,15 +274,20 @@ fn check_quick_reference_and_collect_reads(
 /// missed a second allele (e.g. 1934/1934 where the truth is 1934/22234).
 const UNSPANNED_MARGIN: u32 = 200;
 
-/// How many of `clips` point to an allele longer than any of `called`: all of them when none
-/// of the alleles was resolved, otherwise those more than [`UNSPANNED_MARGIN`] longer than the
-/// longest. A shorter clip is a read that did not span an allele already measured.
+/// How many of `clips` point to an allele longer than any of `called`: all of them when any
+/// of the alleles is unresolved (its length is unknown, so no clip can be ruled out), otherwise
+/// those more than [`UNSPANNED_MARGIN`] longer than the longest. A shorter clip is a read that
+/// did not span an allele already measured.
 fn unspanned_clips(clips: &[u32], called: &[&crate::consensus::Consensus]) -> usize {
-    let longest = called
-        .iter()
-        .filter_map(|c| c.seq.as_ref())
-        .map(String::len)
-        .max();
+    let longest = if called.iter().any(|c| c.seq.is_none()) {
+        None
+    } else {
+        called
+            .iter()
+            .filter_map(|c| c.seq.as_ref())
+            .map(String::len)
+            .max()
+    };
     match longest {
         None => clips.len(),
         Some(len) => clips
@@ -1676,6 +1681,18 @@ mod tests {
         let record =
             genotype_with_extracted_reads(&mut test_repeat(), reads, &fast_phased_cli(3)).unwrap();
         assert!(record.flags.contains("UNSPANNED_EXPANSION=3"));
+    }
+
+    #[test]
+    fn clips_at_a_half_call_all_count() {
+        // a 1/. where the second cluster's consensus failed (RFC1 in the R9 panel, 3802,.):
+        // the missing allele's length is unknown, so clips shorter than the called one count too
+        let called =
+            crate::consensus::Consensus { seq: Some("A".repeat(3802)), ..Default::default() };
+        let unresolved = crate::consensus::Consensus::default();
+        let clips = [1500, 2600, 3000, 4100];
+        assert_eq!(unspanned_clips(&clips, &[&called, &unresolved]), 4);
+        assert_eq!(unspanned_clips(&clips, &[&called]), 1);
     }
 
     #[test]
