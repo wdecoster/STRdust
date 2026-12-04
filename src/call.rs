@@ -150,9 +150,8 @@ fn process_batch(
                     }
                 }
             }
-            // as many reads clipped at the repeat as it takes to flag UNSPANNED_EXPANSION mean
-            // an allele the reads do not span, so the locus is genotyped rather than assumed
-            // reference (#34)
+            // --support reads clipped at the repeat may mean an allele the reads do not span,
+            // so the locus is genotyped rather than assumed reference (#34)
             Some(info)
                 if !args.alignment_all && !info.has_variation && info.clipped < args.support =>
             {

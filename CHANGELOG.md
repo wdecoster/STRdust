@@ -16,6 +16,13 @@ All notable changes to STRdust are documented here.
   let the other haplotype outvote it. With `--mode fast` such loci no longer fall back to `sensitive`
   mode, since re-aligning cannot add HP tags; the bar is then the one `--unphased` uses.
 
+- **`UNSPANNED_EXPANSION` is only raised where the clipped reads point to an allele the call
+  does not contain:** at a no-call, at an allele left unresolved, or when at least `--support`
+  clips are more than 200 bp longer than the allele called for their reads (likely an
+  underestimate). It used to be raised whenever `--support` reads clipped at the repeat, also
+  next to alleles that spanning reads had already sized: on 27 pathogenic-panel samples it
+  fired at 11 known expansions, 6 of which were already called in full.
+
 ### Fixed
 
 - **HP tags from different phase sets were treated as the same haplotype.** `HP=1` in one

@@ -274,6 +274,24 @@ fn check_quick_reference_and_collect_reads(
 /// missed a second allele (e.g. 1934/1934 where the truth is 1934/22234).
 const UNSPANNED_MARGIN: u32 = 200;
 
+/// How many of `clips` point to an allele longer than any of `called`: all of them when none
+/// of the alleles was resolved, otherwise those more than [`UNSPANNED_MARGIN`] longer than the
+/// longest. A shorter clip is a read that did not span an allele already measured.
+fn unspanned_clips(clips: &[u32], called: &[&crate::consensus::Consensus]) -> usize {
+    let longest = called
+        .iter()
+        .filter_map(|c| c.seq.as_ref())
+        .map(String::len)
+        .max();
+    match longest {
+        None => clips.len(),
+        Some(len) => clips
+            .iter()
+            .filter(|&&clip| clip > len as u32 + UNSPANNED_MARGIN)
+            .count(),
+    }
+}
+
 /// POA scoring as configured on the command line.
 ///
 /// Costs are positive numbers, as poasta takes them.
@@ -329,12 +347,14 @@ pub fn genotype_with_extracted_reads(
     let flanking = 5000;
     let mut flags: Vec<String> = vec![];
     // #34: reads ending in a large clip at the repeat belong to an allele they do not span.
-    // Reported on every record, no-calls included, since it is most informative exactly when
-    // too few reads span the locus to call it.
+    // UNSPANNED_EXPANSION is only raised where that changes what the call says: a no-call, an
+    // allele left unresolved, or clips longer than the allele called for their reads (see
+    // unspanned_clips). Clips next to an allele that spanning reads already measured add
+    // nothing, as at most expansions short enough for some reads to span.
     let clipped_total: usize = reads.clipped.iter().map(Vec::len).sum();
-    if clipped_total >= args.support {
-        flags.push(format!("UNSPANNED_EXPANSION={clipped_total}"));
-    }
+    let unspanned_flag = |n: usize| (n >= args.support).then(|| format!("UNSPANNED_EXPANSION={n}"));
+    // clips pointing past the called alleles, set by the path that makes the call
+    let mut unspanned: usize = 0;
 
     // Open FASTA reader to get reference sequence
     let fasta_reader = rust_htslib::faidx::Reader::from_path(&args.fasta)
@@ -351,6 +371,10 @@ pub fn genotype_with_extracted_reads(
     let missing = |support: String, flags: &[String]| {
         let mut record =
             crate::vcf::VCFRecord::missing_genotype(repeat, &repeat_ref_seq, support, args);
+        let mut flags = flags.to_vec();
+        if let Some(flag) = unspanned_flag(clipped_total) {
+            flags.insert(0, flag);
+        }
         if !flags.is_empty() {
             record.flags = format!("{};", flags.join(";"));
         }
@@ -411,6 +435,7 @@ pub fn genotype_with_extracted_reads(
             repeat,
             poa_scoring(args),
         );
+        unspanned = unspanned_clips(&reads.clipped.concat(), &[&consensus]);
         consenses.push(consensus);
         if let Some(ref mut all_ins) = all_insertions {
             all_ins.push(insertions.join(":"));
@@ -468,6 +493,11 @@ pub fn genotype_with_extracted_reads(
                         )
                     });
                 }
+                // each haplotype's clips against its own allele (all of them for an unresolved
+                // one), untagged clips against the longer allele
+                unspanned = unspanned_clips(&reads.clipped[1], &[&consenses[0]])
+                    + unspanned_clips(&reads.clipped[2], &[&consenses[1]])
+                    + unspanned_clips(&reads.clipped[0], &[&consenses[0], &consenses[1]]);
                 if let Some(ref mut all_ins) = all_insertions {
                     all_ins.push(insertions1.join(":"));
                     all_ins.push(insertions2.join(":"));
@@ -570,6 +600,7 @@ pub fn genotype_with_extracted_reads(
                         repeat,
                         poa_scoring(args),
                     ));
+                    unspanned = unspanned_clips(&clipped, &[&consenses[0], &consenses[1]]);
                     if let Some(ref mut all_ins) = all_insertions {
                         all_ins.push(phased.hap1.join(":"));
                         all_ins.push(phase2.join(":"));
@@ -590,11 +621,8 @@ pub fn genotype_with_extracted_reads(
                     // than that cluster's allele point to a second, longer allele they could not
                     // span. Clips shorter than it are just reads not spanning the same allele, as at
                     // a homozygous expansion, and leave the call alone.
-                    let called = consensus.seq.as_ref().map_or(0, String::len) as u32;
-                    let longer = clipped
-                        .iter()
-                        .filter(|&&clip| clip > called + UNSPANNED_MARGIN)
-                        .count();
+                    let longer = unspanned_clips(&clipped, &[&consensus]);
+                    unspanned = longer;
                     if longer >= args.support {
                         // reporting the cluster twice would be a confident homozygous call that
                         // misses the longer allele, so it is left unresolved (e.g. 0/.) instead
@@ -633,6 +661,9 @@ pub fn genotype_with_extracted_reads(
         }
     }
 
+    if let Some(flag) = unspanned_flag(unspanned) {
+        flags.insert(0, flag);
+    }
     if args.debug {
         debug!("{repeat}: Creating VCF record");
     }
@@ -1621,6 +1652,40 @@ mod tests {
             genotype_with_extracted_reads(&mut test_repeat(), reads, &fast_phased_cli(3)).unwrap();
         assert!(!record.flags.contains("UNPHASED_FALLBACK"));
         assert_eq!(record.allele, (".".to_string(), ".".to_string()));
+    }
+
+    #[test]
+    fn clips_next_to_a_measured_allele_raise_no_unspanned_flag() {
+        // alleles of 20 and 40 bp, both spanned; haplotype 2's reads clip at 150 bp, which is
+        // not more than UNSPANNED_MARGIN past its allele
+        let mut reads = sliced_reads(&[(1, 10, 5), (2, 20, 5)], Some(7));
+        reads.clipped[2] = vec![150; 4];
+        let record =
+            genotype_with_extracted_reads(&mut test_repeat(), reads, &fast_phased_cli(3)).unwrap();
+        assert!(!record.flags.contains("UNSPANNED_EXPANSION"));
+        assert_eq!(allele_lengths(&record), (20, 40));
+    }
+
+    #[test]
+    fn clips_past_a_called_allele_raise_the_unspanned_flag() {
+        // haplotype 2 is called at 40 bp from spanning reads, but 3 of its reads clip at 2 kb:
+        // the called allele is likely too short
+        let mut reads = sliced_reads(&[(1, 10, 5), (2, 20, 5)], Some(7));
+        reads.clipped[2] = vec![2000; 3];
+        reads.clipped[1] = vec![150];
+        let record =
+            genotype_with_extracted_reads(&mut test_repeat(), reads, &fast_phased_cli(3)).unwrap();
+        assert!(record.flags.contains("UNSPANNED_EXPANSION=3"));
+    }
+
+    #[test]
+    fn a_no_call_reports_all_its_clips() {
+        let mut reads = sliced_reads(&[(1, 10, 1)], Some(7));
+        reads.clipped[0] = vec![150; 3];
+        let record =
+            genotype_with_extracted_reads(&mut test_repeat(), reads, &fast_phased_cli(3)).unwrap();
+        assert_eq!(record.allele, (".".to_string(), ".".to_string()));
+        assert!(record.flags.contains("UNSPANNED_EXPANSION=3"));
     }
 
     #[test]
