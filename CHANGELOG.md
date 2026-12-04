@@ -44,9 +44,10 @@ All notable changes to STRdust are documented here.
   carry, and reads tagged in another phase set count as untagged (so they can still be used by
   the fallback above). Tagged reads without a `PS` tag keep their HP.
 - **A read was counted twice when its supplementary or secondary alignment also covered the
-  locus.** Such an alignment is now left out when the read's primary alignment is at the same
-  locus, in phased and unphased runs alike, so it no longer adds to support or to the
-  clustering. Read names are now decoded from CRAM to recognise them.
+  locus.** A supplementary alignment is now left out when the read's primary alignment is at
+  the same locus, in phased and unphased runs alike, so it no longer adds to support or to the
+  clustering. The two are matched by their `SA` tags rather than by read name, so read names
+  still need not be decoded from CRAM. Secondary alignments are left out altogether.
 
 ## [1.4.3]
 

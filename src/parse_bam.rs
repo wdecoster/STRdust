@@ -184,6 +184,57 @@ fn supplementary_pieces(record: &bam::Record, chrom: &str) -> Vec<Piece> {
         .collect()
 }
 
+/// An identifier for a read split over several alignments, the same from each of them, so a
+/// supplementary alignment can be matched to its primary without read names (which are not
+/// decoded from CRAM, as that costs time); `None` for a read aligned in one piece.
+///
+/// Every alignment of a split read lists the others in its `SA` tag, so the set of pieces (the
+/// alignment itself plus its `SA` entries) is the same from each piece. A piece is described by
+/// its chromosome, 1-based position, strand, leading clip and reference span, which each piece
+/// reports the same way whether its clips are soft or hard, so reads that start and split at
+/// the same positions (as in targeted sequencing) still differ by where in the read they split.
+/// `chrom` is the record's own chromosome, as the `SA` tag would name it. Taken from inquiSTR.
+pub fn molecule_id(record: &bam::Record, chrom: &str) -> Option<u64> {
+    use rust_htslib::bam::record::Cigar;
+    use std::hash::{Hash, Hasher};
+    let Ok(Aux::String(sa)) = record.aux(b"SA") else {
+        return None;
+    };
+    let clip_and_span = |cigar: &[Cigar]| -> (u32, u32) {
+        let (mut clip, mut span, mut leading) = (0, 0, true);
+        for op in cigar {
+            match op {
+                Cigar::SoftClip(l) | Cigar::HardClip(l) if leading => clip += l,
+                Cigar::Match(l)
+                | Cigar::Del(l)
+                | Cigar::RefSkip(l)
+                | Cigar::Equal(l)
+                | Cigar::Diff(l) => {
+                    leading = false;
+                    span += l;
+                }
+                _ => leading = false,
+            }
+        }
+        (clip, span)
+    };
+    let (clip, span) = clip_and_span(&record.cigar());
+    let mut pieces = vec![(chrom, record.pos() + 1, record.is_reverse(), clip, span)];
+    for entry in sa.split(';').filter(|e| !e.is_empty()) {
+        let fields: Vec<&str> = entry.split(',').collect();
+        if fields.len() < 4 {
+            return None;
+        }
+        let cigar = bam::record::CigarString::try_from(fields[3].as_bytes()).ok()?;
+        let (clip, span) = clip_and_span(&cigar);
+        pieces.push((fields[0], fields[1].parse().ok()?, fields[2] == "-", clip, span));
+    }
+    pieces.sort_unstable();
+    let mut hasher = std::hash::DefaultHasher::new();
+    pieces.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 /// The allele length a split read carries over the repeat `[repeat_lo, repeat_hi)`, if one of
 /// its supplementary `pieces` continues on the far side of the repeat from the end of the
 /// primary alignment that clips there (the `right` end, or the left one), within reach of its
@@ -464,9 +515,7 @@ pub fn create_bam_reader(bamf: &str, fasta: &str) -> bam::IndexedReader {
     if bamf.ends_with(".cram") {
         bam.set_cram_options(
             hts_sys::hts_fmt_option_CRAM_OPT_REQUIRED_FIELDS,
-            // QNAME to recognise a supplementary alignment whose primary is at the same locus
-            hts_sys::sam_fields_SAM_QNAME
-                | hts_sys::sam_fields_SAM_AUX
+            hts_sys::sam_fields_SAM_AUX
                 | hts_sys::sam_fields_SAM_MAPQ
                 | hts_sys::sam_fields_SAM_SEQ,
         )
@@ -975,6 +1024,44 @@ mod slice_tests {
             "chr1,1011,+,470S3000M2030S,60,0;",
         );
         assert_eq!(repeat_clip(&overlapping, "chr1", START, END), None);
+    }
+
+    #[test]
+    fn molecule_id_matches_the_pieces_of_one_read_only() {
+        let piece = |pos, cigar, len, sa: &str| {
+            let mut rec = record(pos, cigar, &vec![b'A'; len]);
+            rec.unset_unmapped();
+            rec.push_aux(b"SA", Aux::String(sa)).unwrap();
+            rec
+        };
+        // a 5.5 kb read: 500 bp primary, then a hard-clipped 3 kb supplementary further on
+        let primary = piece(
+            510,
+            vec![Cigar::Match(500), Cigar::SoftClip(5000)],
+            5500,
+            "chr1,3011,+,2500S3000M,60,0;",
+        );
+        let supplementary = piece(
+            3010,
+            vec![Cigar::HardClip(2500), Cigar::Match(3000)],
+            3000,
+            "chr1,511,+,500M5000S,60,0;",
+        );
+        let id = molecule_id(&primary, "chr1");
+        assert!(id.is_some());
+        assert_eq!(id, molecule_id(&supplementary, "chr1"));
+        // another read with the same alignment positions but split elsewhere in the read
+        let other = piece(
+            3010,
+            vec![Cigar::HardClip(2400), Cigar::Match(3000)],
+            3000,
+            "chr1,511,+,500M4900S,60,0;",
+        );
+        assert_ne!(id, molecule_id(&other, "chr1"));
+        // a read aligned in one piece has no SA tag and no id
+        let mut whole = record(510, vec![Cigar::Match(500)], &[b'A'; 500]);
+        whole.unset_unmapped();
+        assert_eq!(molecule_id(&whole, "chr1"), None);
     }
 
     #[test]

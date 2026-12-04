@@ -296,17 +296,22 @@ fn collect_reads(
         }
     }
 
-    // A secondary or supplementary alignment whose read also has its primary alignment at
-    // the locus is the same molecule seen twice: it is left out, so that a read is counted
-    // once towards support and in the clustering. On its own it still reports the locus.
-    let primaries: std::collections::HashSet<&[u8]> = records()
+    // A supplementary alignment whose read also has its primary alignment at the locus is the
+    // same molecule seen twice: it is left out, so that a read is counted once towards support
+    // and in the clustering. On its own it still reports the locus. The two are matched by
+    // their SA tags (parse_bam::molecule_id), not by name, which is not decoded from CRAM.
+    // Secondary alignments are left out altogether: they have no SA tag to match, and with
+    // MAPQ 0 the --mapq filter removes nearly all of them anyway.
+    let primaries: std::collections::HashSet<u64> = records()
         .filter(|r| !r.is_secondary() && !r.is_supplementary())
-        .map(|r| r.qname())
+        .filter_map(|r| parse_bam::molecule_id(r, &repeat.chrom))
         .collect();
 
     for record in records() {
-        if (record.is_secondary() || record.is_supplementary())
-            && primaries.contains(record.qname())
+        if record.is_secondary()
+            || record.is_supplementary()
+                && parse_bam::molecule_id(record, &repeat.chrom)
+                    .is_some_and(|id| primaries.contains(&id))
         {
             continue;
         }
@@ -363,10 +368,10 @@ fn log_read_origins<'a>(
         matches!(parse_bam::get_phase(record), 1 | 2)
             && parse_bam::get_phase_set(record).is_some_and(|ps| Some(ps) != main_ps)
     };
-    let primary_names: std::collections::HashSet<&[u8]> = records
+    let primary_ids: std::collections::HashSet<u64> = records
         .clone()
         .filter(|r| !r.is_secondary() && !r.is_supplementary())
-        .map(|r| r.qname())
+        .filter_map(|r| parse_bam::molecule_id(r, &repeat.chrom))
         .collect();
     let (mut total, mut secondary, mut tagged_other_ps) = (0, 0, 0);
     let (mut supp, mut supp_tagged, mut supp_other_ps, mut supp_with_primary, mut supp_allele) =
@@ -379,7 +384,10 @@ fn log_read_origins<'a>(
             supp += 1;
             supp_tagged += usize::from(matches!(parse_bam::get_phase(record), 1 | 2));
             supp_other_ps += usize::from(other_ps(record));
-            supp_with_primary += usize::from(primary_names.contains(record.qname()));
+            supp_with_primary += usize::from(
+                parse_bam::molecule_id(record, &repeat.chrom)
+                    .is_some_and(|id| primary_ids.contains(&id)),
+            );
             if sliced {
                 supp_allele += usize::from(
                     parse_bam::repeat_sequence_from_alignment(
