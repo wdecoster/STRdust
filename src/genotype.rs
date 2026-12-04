@@ -571,6 +571,11 @@ pub fn genotype_with_extracted_reads(
                 return Ok(missing(insertions.len().to_string(), &flags));
             }
             if insertions.len() == 1 {
+                // only the first allele is filled, so the second is unresolved and every clip
+                // counts (possible only with --support 1)
+                if let Some(flag) = unspanned_info(&clipped, args.support) {
+                    flags.insert(0, flag);
+                }
                 return Ok(crate::vcf::VCFRecord::single_read(
                     &insertions[0],
                     repeat,
@@ -1725,6 +1730,21 @@ mod tests {
         assert_eq!(
             unspanned_info(&[2600, 1500, 9000, 3000], 3).as_deref(),
             Some("UNSPANNED_EXPANSION=4;UNSPANNED_LEN=2600,9000")
+        );
+    }
+
+    #[test]
+    fn a_single_read_call_reports_its_clips() {
+        // --support 1: one untagged spanning read is reported as the first allele only, so the
+        // clip points to the unresolved second one
+        let mut reads = sliced_reads(&[(0, 10, 1)], Some(7));
+        reads.clipped[0] = vec![150];
+        let record =
+            genotype_with_extracted_reads(&mut test_repeat(), reads, &fast_phased_cli(1)).unwrap();
+        assert!(
+            record
+                .flags
+                .contains("UNSPANNED_EXPANSION=1;UNSPANNED_LEN=150,150")
         );
     }
 

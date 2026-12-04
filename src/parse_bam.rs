@@ -84,6 +84,12 @@ const CLIP_SEARCH: i64 = 100;
 /// Far above the clips sequencing noise leaves, and well below any expansion worth flagging.
 const CLIP_EVIDENCE_MIN: i64 = 100;
 
+/// How far a supplementary piece may overlap the primary in the read and still be taken as the
+/// rest of it: aligners let neighbouring pieces share a few tens of bases. A piece further back
+/// in the read (e.g. units of a tandem duplication aligned to the reference again) is not where
+/// the read resumes past the repeat, and would collapse the estimate to nothing.
+const SPLIT_OVERLAP_MAX: i64 = 50;
+
 /// Evidence that a primary alignment ending at the repeat belongs to an allele too long for
 /// the read to span, as a lower bound of that allele's length (the larger if both ends
 /// qualify): the clip with which it ends there, if at least [`CLIP_EVIDENCE_MIN`].
@@ -112,7 +118,8 @@ pub fn repeat_clip(record: &bam::Record, chrom: &str, start: u32, end: u32) -> O
     let cigar = record.cigar();
     let leading = clip_len(&mut cigar.iter());
     let trailing = clip_len(&mut cigar.iter().rev());
-    let pieces = supplementary_pieces(record, chrom);
+    // only parsed for a read that clips at the repeat, which few do
+    let mut pieces: Option<Vec<Piece>> = None;
     [
         (leading, record.reference_start(), false),
         (trailing, record.reference_end(), true),
@@ -122,7 +129,8 @@ pub fn repeat_clip(record: &bam::Record, chrom: &str, start: u32, end: u32) -> O
         i64::from(len) >= CLIP_EVIDENCE_MIN && clips_into_locus(pos, repeat_lo, repeat_hi)
     })
     .filter_map(|(len, _, right)| {
-        match split_allele_length(record, &pieces, right, len, repeat_lo, repeat_hi) {
+        let pieces = pieces.get_or_insert_with(|| supplementary_pieces(record, chrom));
+        match split_allele_length(record, pieces, right, len, repeat_lo, repeat_hi) {
             Some(allele) => (allele - (repeat_hi - repeat_lo) >= CLIP_EVIDENCE_MIN)
                 .then(|| u32::try_from(allele).unwrap_or(u32::MAX)),
             None => Some(len),
@@ -220,6 +228,9 @@ fn split_allele_length(
                 }
                 (leading - (piece.query_before + piece.query_aligned), primary_start - piece.end)
             };
+            if read_gap < -SPLIT_OVERLAP_MAX {
+                return None;
+            }
             Some((repeat_hi - repeat_lo + read_gap - ref_gap).max(0))
         })
         .max()
@@ -946,6 +957,24 @@ mod slice_tests {
             "chr1,501,+,500M4500S,60,0;",
         );
         assert_eq!(repeat_clip(&left, "chr1", START, END), Some(2500));
+        // a piece past the repeat that comes from earlier in the read (400 bases back, e.g. a
+        // tandem duplication) is not where the read resumes: the clip keeps its length rather
+        // than collapsing to an estimate of nothing
+        let backwards = split(
+            510,
+            vec![Cigar::Match(500), Cigar::SoftClip(5000)],
+            5500,
+            "chr1,1011,+,100S3000M2400S,60,0;",
+        );
+        assert_eq!(repeat_clip(&backwards, "chr1", START, END), Some(5000));
+        // overlapping the primary by a few tens of bases, as aligners do, is still the rest of it
+        let overlapping = split(
+            510,
+            vec![Cigar::Match(500), Cigar::SoftClip(5000)],
+            5500,
+            "chr1,1011,+,470S3000M2030S,60,0;",
+        );
+        assert_eq!(repeat_clip(&overlapping, "chr1", START, END), None);
     }
 
     #[test]

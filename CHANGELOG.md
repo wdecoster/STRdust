@@ -34,6 +34,9 @@ All notable changes to STRdust are documented here.
 
 ### Fixed
 
+- **A read whose alignment ended on the first base of the repeat was not counted as
+  overlapping it** (a 0-based end compared with the 1-based start), so it was neither
+  genotyped nor counted as clipped at the repeat.
 - **HP tags from different phase sets were treated as the same haplotype.** `HP=1` in one
   phase block need not be `HP=1` in the next, so at a locus near a block boundary reads of
   different haplotypes could be pooled into one allele, and `PS` was taken from whichever read

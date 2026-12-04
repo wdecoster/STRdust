@@ -81,12 +81,14 @@ fn process_batch(
         // Check all targets for overlap
         // Repeats are sorted by start position, so we can break early
         for (target_idx, target) in batch.repeats.iter().enumerate() {
+            // target.start is 1-based and target.end inclusive, read_start/read_end 0-based
+            // half-open: the repeat occupies [target.start - 1, target.end)
             // Early exit: if repeat starts after read ends, no subsequent repeats will overlap
-            if target.start >= read_end {
+            if target.start > read_end {
                 break;
             }
 
-            if read_start < target.end && read_end > target.start {
+            if read_start < target.end && read_end >= target.start {
                 overlaps_any = true;
 
                 let info = target_info.entry(target_idx).or_insert_with(|| TargetInfo {
