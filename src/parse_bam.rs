@@ -84,10 +84,17 @@ const CLIP_SEARCH: i64 = 100;
 /// Far above the clips sequencing noise leaves, and well below any expansion worth flagging.
 const CLIP_EVIDENCE_MIN: i64 = 100;
 
-/// The length of the clip with which a primary alignment ends at the repeat, if it is large
-/// enough to be evidence of an allele too long for the read to span (the longer clip if both
-/// ends qualify). Supplementary pieces of the same read are not counted again.
-pub fn repeat_clip(record: &bam::Record, start: u32, end: u32) -> Option<u32> {
+/// Evidence that a primary alignment ending at the repeat belongs to an allele too long for
+/// the read to span, as a lower bound of that allele's length (the larger if both ends
+/// qualify): the clip with which it ends there, if at least [`CLIP_EVIDENCE_MIN`].
+///
+/// A read the aligner split at the repeat, with a supplementary piece (`SA` tag) continuing
+/// on the far side, did cross it: its clip is the rest of the read, not the allele. Its
+/// allele is then estimated from the gap between the two pieces instead (see
+/// [`split_allele_length`]), and it is evidence only if that is at least
+/// [`CLIP_EVIDENCE_MIN`] longer than the reference. Supplementary pieces of the same read are
+/// not counted again.
+pub fn repeat_clip(record: &bam::Record, chrom: &str, start: u32, end: u32) -> Option<u32> {
     use rust_htslib::bam::record::Cigar;
     if record.is_secondary() || record.is_supplementary() || record.is_unmapped() {
         return None;
@@ -105,16 +112,117 @@ pub fn repeat_clip(record: &bam::Record, start: u32, end: u32) -> Option<u32> {
     let cigar = record.cigar();
     let leading = clip_len(&mut cigar.iter());
     let trailing = clip_len(&mut cigar.iter().rev());
+    let pieces = supplementary_pieces(record, chrom);
     [
-        (leading, record.reference_start()),
-        (trailing, record.reference_end()),
+        (leading, record.reference_start(), false),
+        (trailing, record.reference_end(), true),
     ]
     .into_iter()
-    .filter(|&(len, pos)| {
+    .filter(|&(len, pos, _)| {
         i64::from(len) >= CLIP_EVIDENCE_MIN && clips_into_locus(pos, repeat_lo, repeat_hi)
     })
-    .map(|(len, _)| len)
+    .filter_map(|(len, _, right)| {
+        match split_allele_length(record, &pieces, right, len, repeat_lo, repeat_hi) {
+            Some(allele) => (allele - (repeat_hi - repeat_lo) >= CLIP_EVIDENCE_MIN)
+                .then(|| u32::try_from(allele).unwrap_or(u32::MAX)),
+            None => Some(len),
+        }
+    })
     .max()
+}
+
+/// A supplementary alignment of a read, from its `SA` tag
+struct Piece {
+    /// 0-based reference start and end
+    start: i64,
+    end: i64,
+    /// read bases before the piece, and aligned in it, in the orientation of the alignment
+    query_before: i64,
+    query_aligned: i64,
+}
+
+/// The supplementary alignments of `record` on `chrom` and the same strand, from its `SA` tag
+fn supplementary_pieces(record: &bam::Record, chrom: &str) -> Vec<Piece> {
+    let Ok(Aux::String(sa)) = record.aux(b"SA") else {
+        return vec![];
+    };
+    let strand = if record.is_reverse() { "-" } else { "+" };
+    sa.split(';')
+        .filter_map(|entry| {
+            let fields: Vec<&str> = entry.split(',').collect();
+            if fields.len() < 4 || fields[0] != chrom || fields[2] != strand {
+                return None;
+            }
+            let start = fields[1].parse::<i64>().ok()? - 1;
+            let cigar = bam::record::CigarString::try_from(fields[3].as_bytes()).ok()?;
+            let (mut ref_len, mut query_aligned, mut query_before, mut aligned_yet) =
+                (0i64, 0i64, 0i64, false);
+            for op in cigar.iter() {
+                use rust_htslib::bam::record::Cigar::*;
+                match op {
+                    Match(l) | Equal(l) | Diff(l) => {
+                        ref_len += i64::from(*l);
+                        query_aligned += i64::from(*l);
+                        aligned_yet = true;
+                    }
+                    Ins(l) => query_aligned += i64::from(*l),
+                    Del(l) | RefSkip(l) => ref_len += i64::from(*l),
+                    SoftClip(l) | HardClip(l) if !aligned_yet => query_before += i64::from(*l),
+                    _ => {}
+                }
+            }
+            Some(Piece { start, end: start + ref_len, query_before, query_aligned })
+        })
+        .collect()
+}
+
+/// The allele length a split read carries over the repeat `[repeat_lo, repeat_hi)`, if one of
+/// its supplementary `pieces` continues on the far side of the repeat from the end of the
+/// primary alignment that clips there (the `right` end, or the left one), within reach of its
+/// `clip`ped bases. The read bases between the two pieces, less the reference between them,
+/// are what the allele has beyond the reference.
+fn split_allele_length(
+    record: &bam::Record,
+    pieces: &[Piece],
+    right: bool,
+    clip: u32,
+    repeat_lo: i64,
+    repeat_hi: i64,
+) -> Option<i64> {
+    use rust_htslib::bam::record::Cigar;
+    let clip = i64::from(clip);
+    let cigar = record.cigar();
+    let leading: i64 = cigar
+        .iter()
+        .take_while(|op| matches!(op, Cigar::SoftClip(_) | Cigar::HardClip(_)))
+        .map(|op| i64::from(op.len()))
+        .sum();
+    let aligned: i64 = cigar
+        .iter()
+        .filter(|op| {
+            matches!(op, Cigar::Match(_) | Cigar::Ins(_) | Cigar::Equal(_) | Cigar::Diff(_))
+        })
+        .map(|op| i64::from(op.len()))
+        .sum();
+    let (primary_start, primary_end) = (record.reference_start(), record.reference_end());
+    pieces
+        .iter()
+        .filter_map(|piece| {
+            let (read_gap, ref_gap) = if right {
+                // the piece follows the primary, in the read and on the reference
+                if piece.start < repeat_hi - CLIP_SEARCH || piece.start > repeat_hi + clip {
+                    return None;
+                }
+                (piece.query_before - (leading + aligned), piece.start - primary_end)
+            } else {
+                if piece.end > repeat_lo + CLIP_SEARCH || piece.end < repeat_lo - clip {
+                    return None;
+                }
+                (leading - (piece.query_before + piece.query_aligned), primary_start - piece.end)
+            };
+            Some((repeat_hi - repeat_lo + read_gap - ref_gap).max(0))
+        })
+        .max()
 }
 
 /// Slice the repeat allele straight out of the existing alignment.
@@ -767,31 +875,77 @@ mod slice_tests {
         };
         // 500 bp aligned up to the repeat end, then 300 bp clipped: an unspanned expansion
         let right = record(510, vec![Cigar::Match(500), Cigar::SoftClip(300)], &seq(800));
-        assert_eq!(repeat_clip(&right, START, END), Some(300));
+        assert_eq!(repeat_clip(&right, "chr1", START, END), Some(300));
         // clipped on the left, the alignment starting inside the repeat
         let left = record(1005, vec![Cigar::SoftClip(300), Cigar::Match(500)], &seq(800));
-        assert_eq!(repeat_clip(&left, START, END), Some(300));
+        assert_eq!(repeat_clip(&left, "chr1", START, END), Some(300));
         // hard clip outside a soft clip still counts
         let hard = record(
             510,
             vec![Cigar::Match(500), Cigar::SoftClip(5), Cigar::HardClip(400)],
             &seq(505),
         );
-        assert_eq!(repeat_clip(&hard, START, END), Some(405));
+        assert_eq!(repeat_clip(&hard, "chr1", START, END), Some(405));
         // a small clip is noise
         let small = record(510, vec![Cigar::Match(500), Cigar::SoftClip(50)], &seq(550));
-        assert_eq!(repeat_clip(&small, START, END), None);
+        assert_eq!(repeat_clip(&small, "chr1", START, END), None);
         // a large clip far from the repeat is not about this locus
         let far = record(0, vec![Cigar::Match(500), Cigar::SoftClip(300)], &seq(800));
-        assert_eq!(repeat_clip(&far, START, END), None);
+        assert_eq!(repeat_clip(&far, "chr1", START, END), None);
         // a spanning read is not clipped at all
         let spanning = record(500, vec![Cigar::Match(1000)], &seq(1000));
-        assert_eq!(repeat_clip(&spanning, START, END), None);
+        assert_eq!(repeat_clip(&spanning, "chr1", START, END), None);
         // a supplementary piece is not counted again
         let mut supplementary =
             record(510, vec![Cigar::Match(500), Cigar::SoftClip(300)], &seq(800));
         supplementary.set_supplementary();
-        assert_eq!(repeat_clip(&supplementary, START, END), None);
+        assert_eq!(repeat_clip(&supplementary, "chr1", START, END), None);
+    }
+
+    #[test]
+    fn repeat_clip_of_a_split_read_is_its_estimated_allele() {
+        let seq = |n: usize| vec![b'A'; n];
+        let split = |pos, cigar, len, sa: &str| {
+            let mut rec = record(pos, cigar, &seq(len));
+            rec.unset_unmapped();
+            rec.push_aux(b"SA", Aux::String(sa)).unwrap();
+            rec
+        };
+        // 500 bp aligned up to the repeat end, the rest of the 5.5 kb read clipped; it resumes
+        // right after the repeat 2,000 read bases later: a 10 bp repeat grown by 2,000 bp
+        let right = split(
+            510,
+            vec![Cigar::Match(500), Cigar::SoftClip(5000)],
+            5500,
+            "chr1,1011,+,2500S3000M,60,0;",
+        );
+        assert_eq!(repeat_clip(&right, "chr1", START, END), Some(2010));
+        // the same with only 20 bp between the pieces: a split read at a near-reference
+        // allele, no evidence of an expansion, however long its clip
+        let near_ref = split(
+            510,
+            vec![Cigar::Match(500), Cigar::SoftClip(5000)],
+            5500,
+            "chr1,1011,+,520S4980M,60,0;",
+        );
+        assert_eq!(repeat_clip(&near_ref, "chr1", START, END), None);
+        // a piece elsewhere (another chromosome, the other strand) says nothing about the repeat
+        for sa in [
+            "chr2,1011,+,2500S3000M,60,0;",
+            "chr1,1011,-,2500S3000M,60,0;",
+        ] {
+            let elsewhere = split(510, vec![Cigar::Match(500), Cigar::SoftClip(5000)], 5500, sa);
+            assert_eq!(repeat_clip(&elsewhere, "chr1", START, END), Some(5000));
+        }
+        // clipped on the left: the piece before it ends at the repeat start, 2,500 read bases
+        // and 10 reference bases away
+        let left = split(
+            1010,
+            vec![Cigar::SoftClip(3000), Cigar::Match(2000)],
+            5000,
+            "chr1,501,+,500M4500S,60,0;",
+        );
+        assert_eq!(repeat_clip(&left, "chr1", START, END), Some(2500));
     }
 
     #[test]

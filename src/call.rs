@@ -96,7 +96,9 @@ fn process_batch(
                 });
 
                 info.record_indices.push(future_idx);
-                if parse_bam::repeat_clip(&record_rc, target.start, target.end).is_some() {
+                if parse_bam::repeat_clip(&record_rc, &target.chrom, target.start, target.end)
+                    .is_some()
+                {
                     info.clipped += 1;
                 }
 
@@ -314,7 +316,8 @@ fn collect_reads(
         reads.tagged[phase] += 1;
         // counted before slicing drops the read: a read clipped at the repeat is exactly the
         // kind that cannot report an allele, and its haplotype is what the count is for
-        if let Some(clip) = parse_bam::repeat_clip(record, repeat.start, repeat.end) {
+        if let Some(clip) = parse_bam::repeat_clip(record, &repeat.chrom, repeat.start, repeat.end)
+        {
             reads.clipped[phase].push(clip);
         }
         let seq = if sliced {
