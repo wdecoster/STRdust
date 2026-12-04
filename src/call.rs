@@ -252,6 +252,10 @@ fn process_batch(
 /// With `sliced` the repeat allele is cut straight out of each read's alignment
 /// (`--fast`) and reads that do not span the locus are dropped; otherwise the whole read
 /// sequence is stored for re-alignment to the repeat-compressed reference.
+///
+/// Reads go to phase 0 with `--unphased`, on a `--haploid` chromosome, and when they carry no
+/// usable HP tag: none at all, or one from another phase set than the one most tagged reads
+/// at the locus carry, since HP=1 in one phase block need not be HP=1 in the next.
 fn collect_reads(
     filtered_records: &[bam::Record],
     info: &TargetInfo,
@@ -266,20 +270,40 @@ fn collect_reads(
         ps: None,
         sliced,
         clipped: Default::default(),
+        tagged: Default::default(),
     };
+    let records = || {
+        info.record_indices
+            .iter()
+            .map(|&idx| &filtered_records[idx])
+    };
+    // a --haploid chromosome has a single haplotype, so its reads are pooled in phase 0
+    // regardless of any HP tags they carry - that is where the genotyper looks for them
     let pooled = args.is_unphased() || crate::vcf::chrom_is_haploid(args, &repeat.chrom);
+    let main_ps = if pooled {
+        None
+    } else {
+        parse_bam::main_phase_set(records())
+    };
+    if !pooled {
+        reads.ps = main_ps;
+        // once per locus: with --mode fast a locus can be collected a second time, unsliced
+        if log::log_enabled!(log::Level::Debug) && sliced == args.is_fast_mode() {
+            log_read_origins(records(), repeat, main_ps, sliced, args.fast_flank);
+        }
+    }
 
-    for &idx in &info.record_indices {
-        let record = &filtered_records[idx];
+    for record in records() {
+        let phase = if pooled {
+            0
+        } else {
+            parse_bam::phase_in(record, main_ps)
+        };
+        reads.tagged[phase] += 1;
         // counted before slicing drops the read: a read clipped at the repeat is exactly the
         // kind that cannot report an allele, and its haplotype is what the count is for
         if let Some(clip) = parse_bam::repeat_clip(record, repeat.start, repeat.end) {
-            let phase = if pooled {
-                0
-            } else {
-                parse_bam::get_phase(record) as usize
-            };
-            reads.clipped[phase.min(2)].push(clip);
+            reads.clipped[phase].push(clip);
         }
         let seq = if sliced {
             match parse_bam::repeat_sequence_from_alignment(
@@ -296,28 +320,71 @@ fn collect_reads(
         } else {
             record.seq().as_bytes()
         };
-
-        // a --haploid chromosome has a single haplotype, so its reads are pooled in phase 0
-        // regardless of any HP tags they carry - that is where the genotyper looks for them
-        if args.is_unphased() || crate::vcf::chrom_is_haploid(args, &repeat.chrom) {
-            reads.phase0.push(seq);
-        } else {
-            match parse_bam::get_phase(record) {
-                1 => {
-                    reads.phase1.push(seq);
-                    reads.ps = parse_bam::get_phase_set(record);
-                }
-                2 => {
-                    reads.phase2.push(seq);
-                    reads.ps = parse_bam::get_phase_set(record);
-                }
-                _ => {
-                    reads.phase0.push(seq);
-                }
-            }
+        match phase {
+            1 => reads.phase1.push(seq),
+            2 => reads.phase2.push(seq),
+            _ => reads.phase0.push(seq),
         }
     }
     reads
+}
+
+/// Debug diagnostics on where the reads at a locus come from, one `key=value` line per
+/// locus so a whole run can be tallied: how many are secondary or supplementary alignments,
+/// whether those carry HP tags and from which phase set, how many supplementary pieces belong
+/// to a read whose primary alignment is also at the locus (one molecule counted twice), and
+/// how many (with `--mode fast`) yield an allele sequence. `tagged_other_ps` counts the
+/// primary reads whose HP tag is dropped because it belongs to another phase set.
+fn log_read_origins<'a>(
+    records: impl Iterator<Item = &'a bam::Record> + Clone,
+    repeat: &crate::repeats::RepeatInterval,
+    main_ps: Option<u32>,
+    sliced: bool,
+    fast_flank: u32,
+) {
+    let other_ps = |record: &bam::Record| {
+        matches!(parse_bam::get_phase(record), 1 | 2)
+            && parse_bam::get_phase_set(record).is_some_and(|ps| Some(ps) != main_ps)
+    };
+    let primary_names: std::collections::HashSet<&[u8]> = records
+        .clone()
+        .filter(|r| !r.is_secondary() && !r.is_supplementary())
+        .map(|r| r.qname())
+        .collect();
+    let (mut total, mut secondary, mut tagged_other_ps) = (0, 0, 0);
+    let (mut supp, mut supp_tagged, mut supp_other_ps, mut supp_with_primary, mut supp_allele) =
+        (0, 0, 0, 0, 0);
+    for record in records {
+        total += 1;
+        if record.is_secondary() {
+            secondary += 1;
+        } else if record.is_supplementary() {
+            supp += 1;
+            supp_tagged += usize::from(matches!(parse_bam::get_phase(record), 1 | 2));
+            supp_other_ps += usize::from(other_ps(record));
+            supp_with_primary += usize::from(primary_names.contains(record.qname()));
+            if sliced {
+                supp_allele += usize::from(
+                    parse_bam::repeat_sequence_from_alignment(
+                        record,
+                        repeat.start,
+                        repeat.end,
+                        fast_flank,
+                    )
+                    .is_some(),
+                );
+            }
+        } else {
+            tagged_other_ps += usize::from(other_ps(record));
+        }
+    }
+    debug!(
+        "{repeat}: read origins: reads={total} secondary={secondary} supplementary={supp} \
+         supplementary_tagged={supp_tagged} supplementary_other_ps={supp_other_ps} \
+         supplementary_with_primary={supp_with_primary} supplementary_allele={supp_allele} \
+         tagged_other_ps={tagged_other_ps} main_ps={}",
+        main_ps.map_or("none".to_string(), |ps| ps.to_string())
+    );
 }
 
 /// Whether the sliced reads still support a call, i.e. whether `--mode fast` can be used
@@ -326,18 +393,24 @@ fn collect_reads(
 ///
 /// The bar is what genotyping will actually need: `--support` reads for the one haplotype
 /// of a haploid chromosome, `--support` per haplotype when the input is already phased, and
-/// twice that when unphased reads still have to be split into two haplotypes.
+/// twice that when unphased reads still have to be split into two haplotypes. A phased locus
+/// whose HP tags cannot give each haplotype `--support` reads even before slicing (untagged
+/// reads, tags from another phase set) will be split like unphased reads whichever path it
+/// takes, so it gets the unphased bar; re-aligning cannot add tags.
 fn enough_support(
     reads: &parse_bam::Reads,
     repeat: &crate::repeats::RepeatInterval,
     args: &Cli,
 ) -> bool {
+    let pooled = reads.phase0.len() + reads.phase1.len() + reads.phase2.len();
     if crate::vcf::chrom_is_haploid(args, &repeat.chrom) {
         reads.phase0.len() >= args.support
     } else if args.is_unphased() {
-        reads.phase0.len() >= 2 * args.support
-    } else {
+        pooled >= 2 * args.support
+    } else if reads.tagged[1] >= args.support && reads.tagged[2] >= args.support {
         reads.phase1.len() >= args.support && reads.phase2.len() >= args.support
+    } else {
+        pooled >= 2 * args.support
     }
 }
 

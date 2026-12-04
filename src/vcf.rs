@@ -803,7 +803,7 @@ pub fn write_vcf_header(args: &Cli) {
         r#"##INFO=<ID=CLUSTERFAILURE,Number=0,Type=Flag,Description="If unphased input failed to form any haplotype cluster (reported as homozygous)">"#
     );
     println!(
-        r#"##INFO=<ID=EXPANSION_OUTLIER,Number=0,Type=Flag,Description="At least 2 reads are more than 2x longer than the longer called allele, suggesting a larger expansion missed by both alleles (only with --unphased)">"#
+        r#"##INFO=<ID=EXPANSION_OUTLIER,Number=0,Type=Flag,Description="At least 2 reads are more than 2x longer than the longer called allele, suggesting a larger expansion missed by both alleles (only for reads split by clustering: --unphased or UNPHASED_FALLBACK)">"#
     );
     println!(
         r#"##INFO=<ID=IMPRECISE_LENGTH,Number=0,Type=Flag,Description="A called allele has a wide read-length spread (coefficient of variation > 0.2); the reported consensus length may not be representative">"#
@@ -816,6 +816,9 @@ pub fn write_vcf_header(args: &Cli) {
     );
     println!(
         r#"##INFO=<ID=UNSPANNED_EXPANSION,Number=1,Type=Integer,Description="Number of reads ending in a large clip at the repeat: evidence of an allele too long for them to span. A haplotype without spanning reads is then reported unresolved (e.g. 0|.) rather than called">"#
+    );
+    println!(
+        r#"##INFO=<ID=UNPHASED_FALLBACK,Number=0,Type=Flag,Description="Phased input, but the HP tags at this locus could not give both haplotypes --support reads (counting only the phase set most tagged reads carry): all reads, tagged and untagged, were split by clustering as with --unphased, so the genotype is unphased">"#
     );
     println!(
         r#"##INFO=<ID=QUICKREF,Number=0,Type=Flag,Description="Locus identified as homozygous reference via fast CIGAR check, alignment skipped">"#

@@ -287,6 +287,9 @@ pub struct Reads {
     /// Clip lengths of the reads clipped at the repeat (see [`repeat_clip`]) per phase
     /// 0/1/2: evidence of an allele too long for the reads to span.
     pub clipped: [Vec<u32>; 3],
+    /// Reads routed to phase 0/1/2 before `--mode fast` drops the ones that do not span the
+    /// locus: whether the HP tags could support a call per haplotype at all.
+    pub tagged: [usize; 3],
 }
 
 impl Reads {
@@ -361,7 +364,7 @@ pub fn create_bam_reader(bamf: &str, fasta: &str) -> bam::IndexedReader {
 /// previously, any locus above the read cap could report a different allele length on a
 /// second identical invocation, which silently put a floor under how small a difference a
 /// benchmark could resolve.
-pub fn downsample_reads_inplace(phase_reads: &mut Vec<Vec<u8>>, max_reads: usize) {
+pub fn downsample_reads_inplace<T>(phase_reads: &mut Vec<T>, max_reads: usize) {
     let n_reads = phase_reads.len();
     if n_reads <= max_reads {
         return; // No downsampling needed
@@ -404,6 +407,7 @@ pub fn process_collected_reads(
         ps: None,
         sliced: false,
         clipped: Default::default(),
+        tagged: Default::default(),
     };
 
     // Extract sequences from collected records
@@ -476,6 +480,7 @@ pub fn get_overlapping_reads(
         ps: None,
         sliced: false,
         clipped: Default::default(),
+        tagged: Default::default(),
     };
 
     // extract sequences spanning the repeat locus
@@ -543,6 +548,47 @@ pub fn get_phase(record: &bam::Record) -> u8 {
             _ => panic!("Unexpected type of Aux {value:?} for HP"),
         },
         Err(_e) => 0,
+    }
+}
+
+/// The phase set to genotype a locus with: the one carried by most of its HP-tagged primary
+/// reads (ties go to the lowest), or None when none of them has a PS tag.
+///
+/// HP values only compare within one phase set (the PS tag): HP=1 in one phase block need
+/// not be the same haplotype as HP=1 in the next, so near a block boundary the reads of only
+/// one phase set can be split by their tags. Secondary and supplementary alignments do not
+/// count: they carry the tags of their read, which may have been phased somewhere else.
+pub fn main_phase_set<'a>(records: impl IntoIterator<Item = &'a bam::Record>) -> Option<u32> {
+    let mut counts: std::collections::BTreeMap<u32, usize> = Default::default();
+    for record in records {
+        if record.is_secondary() || record.is_supplementary() {
+            continue;
+        }
+        if matches!(get_phase(record), 1 | 2)
+            && let Some(ps) = get_phase_set(record)
+        {
+            *counts.entry(ps).or_default() += 1;
+        }
+    }
+    // max_by keeps the last of equal elements, so compare the phase sets in reverse to keep
+    // the lowest one on a tie
+    counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+        .map(|(ps, _)| ps)
+}
+
+/// The haplotype (1 or 2) a read counts towards at a locus genotyped with phase set
+/// `main_ps` (see [`main_phase_set`]), or 0: for an untagged read, and for one tagged in
+/// another phase set, whose HP says nothing about the haplotypes of `main_ps`. A tagged read
+/// without a PS tag keeps its HP, so data phased without phase sets are not affected.
+pub fn phase_in(record: &bam::Record, main_ps: Option<u32>) -> usize {
+    match get_phase(record) {
+        hp @ (1 | 2) => match (main_ps, get_phase_set(record)) {
+            (Some(main), Some(ps)) if ps != main => 0,
+            _ => usize::from(hp),
+        },
+        _ => 0,
     }
 }
 
@@ -862,5 +908,73 @@ mod slice_tests {
         // read is soft-clipped inside the window
         let rec = record(950, vec![Cigar::Match(55), Cigar::SoftClip(45)], &seq);
         assert!(repeat_sequence_from_alignment(&rec, START, END, 0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod phase_set_tests {
+    use super::*;
+    use rust_htslib::bam::record::Record;
+
+    /// A read with the given HP and PS tags (0 / None for an absent tag)
+    fn read(hp: u8, ps: Option<u32>) -> Record {
+        let mut rec = Record::new();
+        if hp != 0 {
+            rec.push_aux(b"HP", Aux::U8(hp)).unwrap();
+        }
+        if let Some(ps) = ps {
+            rec.push_aux(b"PS", Aux::I32(ps as i32)).unwrap();
+        }
+        rec
+    }
+
+    #[test]
+    fn the_main_phase_set_is_the_one_most_tagged_reads_carry() {
+        let reads = [
+            read(1, Some(9)),
+            read(1, Some(7)),
+            read(2, Some(7)),
+            read(2, Some(7)),
+        ];
+        assert_eq!(main_phase_set(&reads), Some(7));
+        // a tie goes to the lowest phase set
+        assert_eq!(main_phase_set(&[read(1, Some(9)), read(2, Some(7))]), Some(7));
+    }
+
+    #[test]
+    fn untagged_reads_and_reads_without_ps_do_not_count() {
+        // three untagged reads in PS 9 and two tagged reads without a PS do not outvote PS 7
+        let reads = [
+            read(1, Some(7)),
+            read(0, Some(9)),
+            read(0, Some(9)),
+            read(0, Some(9)),
+            read(2, None),
+            read(1, None),
+        ];
+        assert_eq!(main_phase_set(&reads), Some(7));
+        assert_eq!(main_phase_set(&[read(1, None), read(2, None)]), None);
+        assert_eq!(main_phase_set(&[]), None);
+    }
+
+    #[test]
+    fn supplementary_and_secondary_alignments_do_not_count() {
+        let mut supplementary = read(1, Some(9));
+        supplementary.set_supplementary();
+        let mut secondary = read(2, Some(9));
+        secondary.set_secondary();
+        let reads = [read(1, Some(7)), supplementary, secondary];
+        assert_eq!(main_phase_set(&reads), Some(7));
+    }
+
+    #[test]
+    fn reads_tagged_in_another_phase_set_count_as_untagged() {
+        assert_eq!(phase_in(&read(1, Some(7)), Some(7)), 1);
+        assert_eq!(phase_in(&read(2, Some(9)), Some(7)), 0);
+        // no PS tag, or no main phase set: the HP tag is used as it is
+        assert_eq!(phase_in(&read(2, None), Some(7)), 2);
+        assert_eq!(phase_in(&read(2, Some(9)), None), 2);
+        assert_eq!(phase_in(&read(0, Some(7)), Some(7)), 0);
+        assert_eq!(phase_in(&read(3, Some(7)), Some(7)), 0);
     }
 }

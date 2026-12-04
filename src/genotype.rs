@@ -390,6 +390,8 @@ pub fn genotype_with_extracted_reads(
 
     // alignments can be extracted in an unphased manner, if the chromosome is --haploid or the --unphased is set
     let unphased = crate::vcf::chrom_is_haploid(args, &repeat.chrom) || args.is_unphased();
+    // phase set of the call, cleared when a phased run falls back to clustering
+    let mut ps = reads.ps;
 
     if crate::vcf::chrom_is_haploid(args, &repeat.chrom) {
         // Haploid chromosome
@@ -413,173 +415,214 @@ pub fn genotype_with_extracted_reads(
         if let Some(ref mut all_ins) = all_insertions {
             all_ins.push(insertions.join(":"));
         }
-    } else if unphased {
-        // Unphased
-        let seq = &reads.phase0;
-        debug!("{repeat}: Unphased: Aligning {} reads", seq.len());
-        let insertions = get_insertions(seq, aligner.as_ref(), args, flanking, repeat);
-        if insertions.len() < args.support {
-            debug!("{repeat}: Not enough insertions found: {}", insertions.len());
-            return Ok(missing(insertions.len().to_string(), &flags));
-        }
-        if insertions.len() == 1 {
-            return Ok(crate::vcf::VCFRecord::single_read(
-                &insertions[0],
-                repeat,
-                &repeat_ref_seq,
-                all_insertions,
-                reads.ps,
-                flags,
-                args,
-            ));
-        }
-
-        debug!("{repeat}: Phasing {} insertions", insertions.len());
-        let phased = match args.phasing_strategy() {
-            crate::PhasingStrategy::Ward => crate::phase_insertions::split(
-                &insertions,
-                repeat,
-                args.find_outliers,
-                args.min_haplotype_fraction,
-                args.support,
-            ),
-            crate::PhasingStrategy::Dbscan => crate::phase_insertions::split_dbscan(
-                &insertions,
-                repeat,
-                args.find_outliers,
-                args.support,
-                args.dbscan_eps,
-                args.dbscan_length_weight,
-            ),
-            // 'both' reports the Ward call; DBSCAN is run separately below for QC discordance.
-            crate::PhasingStrategy::Both => crate::phase_insertions::split(
-                &insertions,
-                repeat,
-                args.find_outliers,
-                args.min_haplotype_fraction,
-                args.support,
-            ),
-        };
-        match phased.hap2 {
-            Some(phase2) => {
-                consenses.push(crate::consensus::consensus(
-                    &phased.hap1,
-                    args.support,
-                    args.consensus_reads,
-                    repeat,
-                    poa_scoring(args),
-                ));
-                consenses.push(crate::consensus::consensus(
-                    &phase2,
-                    args.support,
-                    args.consensus_reads,
-                    repeat,
-                    poa_scoring(args),
-                ));
-                if let Some(ref mut all_ins) = all_insertions {
-                    all_ins.push(phased.hap1.join(":"));
-                    all_ins.push(phase2.join(":"));
-                }
-            }
-            None => {
-                if phased.hap1.len() < args.support {
-                    return Ok(missing(insertions.len().to_string(), &flags));
-                }
-                let consensus = crate::consensus::consensus(
-                    &phased.hap1,
-                    args.support,
-                    args.consensus_reads,
-                    repeat,
-                    poa_scoring(args),
-                );
-                // #34: every spanning read fell in one cluster, but reads whose clips are longer
-                // than that cluster's allele point to a second, longer allele they could not
-                // span. Clips shorter than it are just reads not spanning the same allele, as at
-                // a homozygous expansion, and leave the call alone.
-                let called = consensus.seq.as_ref().map_or(0, String::len) as u32;
-                let longer = reads.clipped[0]
-                    .iter()
-                    .filter(|&&clip| clip > called + UNSPANNED_MARGIN)
-                    .count();
-                if longer >= args.support {
-                    // reporting the cluster twice would be a confident homozygous call that
-                    // misses the longer allele, so it is left unresolved (e.g. 0/.) instead
-                    consenses.push(consensus);
-                    consenses.push(crate::consensus::Consensus {
-                        support: longer,
-                        ..Default::default()
-                    });
-                } else {
-                    consenses.push(consensus.clone());
-                    consenses.push(consensus);
-                }
-                // only a genuine clustering failure is flagged; a single cluster is a
-                // legitimate homozygous call and carries no flag
-                if let Some(splitflag) = phased.flag {
-                    flags.push(splitflag);
-                }
-                if let Some(ref mut all_ins) = all_insertions {
-                    all_ins.push(phased.hap1.join(":"));
-                }
-            }
-        }
-        n_clusters = phased.n_clusters;
-        outliers = phased.outliers;
-        if expansion_outlier_flagged(&insertions, &consenses) {
-            flags.push("EXPANSION_OUTLIER".to_string());
-        }
-        if matches!(args.phasing_strategy(), crate::PhasingStrategy::Both) {
-            let (discordant, dbscan_rb_str) =
-                dbscan_qc_comparison(&insertions, repeat, args, &consenses);
-            if discordant {
-                flags.push("DISCORDANT_LENGTH".to_string());
-                dbscan_rb = Some(dbscan_rb_str);
-            }
-        }
     } else {
-        // Phased
-        let seq1 = &reads.phase1;
-        let seq2 = &reads.phase2;
-        debug!(
-            "{repeat}: Phased: Aligning {} and {} reads for haplotypes 1 and 2",
-            seq1.len(),
-            seq2.len()
-        );
-        let insertions1 = get_insertions(seq1, aligner.as_ref(), args, flanking, repeat);
-        let insertions2 = get_insertions(seq2, aligner.as_ref(), args, flanking, repeat);
-        debug!(
-            "{repeat}: Phased: Got {} and {} insertions for haplotypes 1 and 2",
-            insertions1.len(),
-            insertions2.len()
-        );
-        let short = [
-            insertions1.len() < args.support,
-            insertions2.len() < args.support,
-        ];
-        // #34: one haplotype lacks spanning reads but its reads end clipped at the repeat,
-        // i.e. it carries an allele too long for them. The other haplotype is still called,
-        // as a half-call (e.g. 0|.), rather than discarding it along with the unresolved one.
-        let half_call = short[0] != short[1]
-            && reads.clipped[if short[0] { 1 } else { 2 }].len() >= args.support;
-        if (short[0] || short[1]) && !half_call {
-            return Ok(missing(format!("{},{}", insertions1.len(), insertions2.len()), &flags));
-        }
-        for (insertions, unresolved) in [(&insertions1, short[0]), (&insertions2, short[1])] {
-            consenses.push(if unresolved {
-                crate::consensus::Consensus { support: insertions.len(), ..Default::default() }
+        // Reads to split into two alleles by clustering, with the clips that go with them:
+        // every read with --unphased, and in a phased run every read at a locus whose HP tags
+        // cannot support a call per haplotype
+        let pooled: Option<(Vec<String>, Vec<u32>)> = if unphased {
+            let seq = &reads.phase0;
+            debug!("{repeat}: Unphased: Aligning {} reads", seq.len());
+            Some((
+                get_insertions(seq, aligner.as_ref(), args, flanking, repeat),
+                reads.clipped[0].clone(),
+            ))
+        } else {
+            let seq1 = &reads.phase1;
+            let seq2 = &reads.phase2;
+            debug!(
+                "{repeat}: Phased: Aligning {} and {} reads for haplotypes 1 and 2",
+                seq1.len(),
+                seq2.len()
+            );
+            let insertions1 = get_insertions(seq1, aligner.as_ref(), args, flanking, repeat);
+            let insertions2 = get_insertions(seq2, aligner.as_ref(), args, flanking, repeat);
+            debug!(
+                "{repeat}: Phased: Got {} and {} insertions for haplotypes 1 and 2",
+                insertions1.len(),
+                insertions2.len()
+            );
+            let short = [
+                insertions1.len() < args.support,
+                insertions2.len() < args.support,
+            ];
+            // #34: one haplotype lacks spanning reads but its reads end clipped at the repeat,
+            // i.e. it carries an allele too long for them. The other haplotype is still called,
+            // as a half-call (e.g. 0|.), rather than discarding it along with the unresolved one.
+            let half_call = short[0] != short[1]
+                && reads.clipped[if short[0] { 1 } else { 2 }].len() >= args.support;
+            if !short[0] && !short[1] || half_call {
+                for (insertions, unresolved) in [(&insertions1, short[0]), (&insertions2, short[1])]
+                {
+                    consenses.push(if unresolved {
+                        crate::consensus::Consensus {
+                            support: insertions.len(),
+                            ..Default::default()
+                        }
+                    } else {
+                        crate::consensus::consensus(
+                            insertions,
+                            args.support,
+                            args.consensus_reads,
+                            repeat,
+                            poa_scoring(args),
+                        )
+                    });
+                }
+                if let Some(ref mut all_ins) = all_insertions {
+                    all_ins.push(insertions1.join(":"));
+                    all_ins.push(insertions2.join(":"));
+                }
+                None
             } else {
-                crate::consensus::consensus(
-                    insertions,
-                    args.support,
-                    args.consensus_reads,
+                // A haplotype has fewer than --support tagged reads: the locus is in a run of
+                // homozygosity or a gap between phase blocks, where the phaser had no
+                // heterozygous variants to tag reads with, or most of its tagged reads came from
+                // another phase set than the main one and count as untagged (see
+                // call::collect_reads). The untagged reads would otherwise go unused while the locus is a no-call, so all
+                // reads are pooled and split by clustering, as with --unphased.
+                let (n1, n2) = (insertions1.len(), insertions2.len());
+                let insertions0 =
+                    get_insertions(&reads.phase0, aligner.as_ref(), args, flanking, repeat);
+                let mut insertions = [insertions1, insertions2, insertions0].concat();
+                if insertions.len() < args.support {
+                    return Ok(missing(format!("{n1},{n2}"), &flags));
+                }
+                debug!(
+                    "{repeat}: Phased: too few tagged reads ({n1},{n2}), pooling {} reads",
+                    insertions.len()
+                );
+                if args.max_number_reads != -1 {
+                    parse_bam::downsample_reads_inplace(
+                        &mut insertions,
+                        args.max_number_reads as usize,
+                    );
+                }
+                flags.push("UNPHASED_FALLBACK".to_string());
+                // the alleles come from clustering, so they have no phase
+                ps = None;
+                Some((insertions, reads.clipped.concat()))
+            }
+        };
+
+        if let Some((insertions, clipped)) = pooled {
+            if insertions.len() < args.support {
+                debug!("{repeat}: Not enough insertions found: {}", insertions.len());
+                return Ok(missing(insertions.len().to_string(), &flags));
+            }
+            if insertions.len() == 1 {
+                return Ok(crate::vcf::VCFRecord::single_read(
+                    &insertions[0],
                     repeat,
-                    poa_scoring(args),
-                )
-            });
-        }
-        if let Some(ref mut all_ins) = all_insertions {
-            all_ins.push(insertions1.join(":"));
-            all_ins.push(insertions2.join(":"));
+                    &repeat_ref_seq,
+                    all_insertions,
+                    ps,
+                    flags,
+                    args,
+                ));
+            }
+
+            debug!("{repeat}: Phasing {} insertions", insertions.len());
+            let phased = match args.phasing_strategy() {
+                crate::PhasingStrategy::Ward => crate::phase_insertions::split(
+                    &insertions,
+                    repeat,
+                    args.find_outliers,
+                    args.min_haplotype_fraction,
+                    args.support,
+                ),
+                crate::PhasingStrategy::Dbscan => crate::phase_insertions::split_dbscan(
+                    &insertions,
+                    repeat,
+                    args.find_outliers,
+                    args.support,
+                    args.dbscan_eps,
+                    args.dbscan_length_weight,
+                ),
+                // 'both' reports the Ward call; DBSCAN is run separately below for QC discordance.
+                crate::PhasingStrategy::Both => crate::phase_insertions::split(
+                    &insertions,
+                    repeat,
+                    args.find_outliers,
+                    args.min_haplotype_fraction,
+                    args.support,
+                ),
+            };
+            match phased.hap2 {
+                Some(phase2) => {
+                    consenses.push(crate::consensus::consensus(
+                        &phased.hap1,
+                        args.support,
+                        args.consensus_reads,
+                        repeat,
+                        poa_scoring(args),
+                    ));
+                    consenses.push(crate::consensus::consensus(
+                        &phase2,
+                        args.support,
+                        args.consensus_reads,
+                        repeat,
+                        poa_scoring(args),
+                    ));
+                    if let Some(ref mut all_ins) = all_insertions {
+                        all_ins.push(phased.hap1.join(":"));
+                        all_ins.push(phase2.join(":"));
+                    }
+                }
+                None => {
+                    if phased.hap1.len() < args.support {
+                        return Ok(missing(insertions.len().to_string(), &flags));
+                    }
+                    let consensus = crate::consensus::consensus(
+                        &phased.hap1,
+                        args.support,
+                        args.consensus_reads,
+                        repeat,
+                        poa_scoring(args),
+                    );
+                    // #34: every spanning read fell in one cluster, but reads whose clips are longer
+                    // than that cluster's allele point to a second, longer allele they could not
+                    // span. Clips shorter than it are just reads not spanning the same allele, as at
+                    // a homozygous expansion, and leave the call alone.
+                    let called = consensus.seq.as_ref().map_or(0, String::len) as u32;
+                    let longer = clipped
+                        .iter()
+                        .filter(|&&clip| clip > called + UNSPANNED_MARGIN)
+                        .count();
+                    if longer >= args.support {
+                        // reporting the cluster twice would be a confident homozygous call that
+                        // misses the longer allele, so it is left unresolved (e.g. 0/.) instead
+                        consenses.push(consensus);
+                        consenses.push(crate::consensus::Consensus {
+                            support: longer,
+                            ..Default::default()
+                        });
+                    } else {
+                        consenses.push(consensus.clone());
+                        consenses.push(consensus);
+                    }
+                    // only a genuine clustering failure is flagged; a single cluster is a
+                    // legitimate homozygous call and carries no flag
+                    if let Some(splitflag) = phased.flag {
+                        flags.push(splitflag);
+                    }
+                    if let Some(ref mut all_ins) = all_insertions {
+                        all_ins.push(phased.hap1.join(":"));
+                    }
+                }
+            }
+            n_clusters = phased.n_clusters;
+            outliers = phased.outliers;
+            if expansion_outlier_flagged(&insertions, &consenses) {
+                flags.push("EXPANSION_OUTLIER".to_string());
+            }
+            if matches!(args.phasing_strategy(), crate::PhasingStrategy::Both) {
+                let (discordant, dbscan_rb_str) =
+                    dbscan_qc_comparison(&insertions, repeat, args, &consenses);
+                if discordant {
+                    flags.push("DISCORDANT_LENGTH".to_string());
+                    dbscan_rb = Some(dbscan_rb_str);
+                }
+            }
         }
     }
 
@@ -594,7 +637,7 @@ pub fn genotype_with_extracted_reads(
         n_clusters,
         dbscan_rb,
         repeat,
-        reads.ps,
+        ps,
         flags,
         args,
     ))
@@ -911,7 +954,7 @@ fn genotype_repeat(
 /// aligned to the repeat-compressed reference; without one (`--fast`) they are already
 /// the repeat alleles cut out of the BAM alignment and only need converting to `String`.
 fn get_insertions(
-    seq: &Vec<Vec<u8>>,
+    seq: &[Vec<u8>],
     aligner: Option<&Aligner<Built>>,
     args: &Cli,
     flanking: u32,
@@ -931,7 +974,7 @@ fn get_insertions(
 
 // may adapt the function below to allow for multiple alignment methods later
 fn find_insertions(
-    seq: &Vec<Vec<u8>>,
+    seq: &[Vec<u8>],
     aligner: &Aligner<Built>,
     minlen: usize,
     flanking: u32,
@@ -1439,5 +1482,146 @@ mod tests {
                 panic!("Expected a numeric SUP value, got {:?}", record.support.0)
             });
         assert!(support >= 5, "Expected at least 5 supporting reads, got {support}");
+    }
+
+    /// Phased-mode arguments for genotyping already-sliced reads (`--mode fast`)
+    fn fast_phased_cli(support: usize) -> Cli {
+        Cli {
+            bam: String::from("test_data/small-test-phased.bam"),
+            fasta: String::from("test_data/chr7.fa.gz"),
+            region: None,
+            region_file: None,
+            pathogenic: false,
+            minlen: 4,
+            support,
+            mapq: 10,
+            somatic: false,
+            unphased: None,
+            find_outliers: false,
+            min_haplotype_fraction: 0.1,
+            threads: 1,
+            sample: None,
+            haploid: None,
+            debug: false,
+            sorted: false,
+            consensus_reads: 20,
+            max_number_reads: 60,
+            max_locus: None,
+            alignment_all: false,
+            junction_window: 30,
+            priority: crate::Priority::Balanced,
+            ref_max_edits: -1,
+            ref_edit_divisor: 0,
+            ref_edit_inclusive: false,
+            poa_medoid_seed: true,
+            poa_trim_fraction: 0.35,
+            poa_mismatch: 3,
+            poa_gap: 2,
+            poa_ties: crate::consensus::PoaTies::MedianLength,
+            outlier_std_factor: 2.0,
+            outlier_min_std: 2,
+            dbscan_eps: crate::phase_insertions::DBSCAN_EPS,
+            dbscan_length_weight: crate::phase_insertions::DBSCAN_LENGTH_WEIGHT,
+            mode: crate::GenotypingMode::Fast,
+            fast_flank: 20,
+        }
+    }
+
+    /// Sliced reads: `n` copies of (CA)x per (phase, x) entry
+    fn sliced_reads(spec: &[(usize, usize, usize)], ps: Option<u32>) -> parse_bam::Reads {
+        let mut reads = parse_bam::Reads {
+            phase0: vec![],
+            phase1: vec![],
+            phase2: vec![],
+            ps,
+            sliced: true,
+            clipped: Default::default(),
+            tagged: Default::default(),
+        };
+        for &(phase, copies, n) in spec {
+            let target = match phase {
+                1 => &mut reads.phase1,
+                2 => &mut reads.phase2,
+                _ => &mut reads.phase0,
+            };
+            target.extend((0..n).map(|_| b"CA".repeat(copies)));
+            reads.tagged[phase] += n;
+        }
+        reads
+    }
+
+    fn test_repeat() -> crate::repeats::RepeatInterval {
+        crate::repeats::RepeatInterval {
+            chrom: "chr7".into(),
+            start: 154654404,
+            end: 154654432,
+            created: None,
+            id: None,
+        }
+    }
+
+    /// (RB of the shorter allele, RB of the longer one)
+    fn allele_lengths(record: &crate::vcf::VCFRecord) -> (i64, i64) {
+        let a: i64 = record.full_length.0.parse().unwrap();
+        let b: i64 = record.full_length.1.parse().unwrap();
+        (a.min(b), a.max(b))
+    }
+
+    #[test]
+    fn phased_run_uses_hp_tags_when_both_haplotypes_have_support() {
+        let reads = sliced_reads(&[(1, 10, 4), (2, 20, 4), (0, 30, 6)], Some(7));
+        let record =
+            genotype_with_extracted_reads(&mut test_repeat(), reads, &fast_phased_cli(3)).unwrap();
+        assert!(!record.flags.contains("UNPHASED_FALLBACK"));
+        assert_eq!(record.ps, Some(7));
+        // the untagged reads do not take part
+        assert_eq!(allele_lengths(&record), (20, 40));
+    }
+
+    #[test]
+    fn phased_run_without_tagged_reads_is_split_by_clustering() {
+        // a run of homozygosity: plenty of reads, none of them HP-tagged
+        let reads = sliced_reads(&[(0, 10, 5), (0, 20, 5)], None);
+        let record =
+            genotype_with_extracted_reads(&mut test_repeat(), reads, &fast_phased_cli(3)).unwrap();
+        assert!(record.flags.contains("UNPHASED_FALLBACK"), "{}", record.flags);
+        assert_eq!(record.ps, None);
+        assert_eq!(allele_lengths(&record), (20, 40));
+    }
+
+    #[test]
+    fn phased_run_pools_untagged_reads_when_a_haplotype_lacks_support() {
+        // 2 tagged reads per haplotype (support 3), the rest untagged
+        let reads = sliced_reads(&[(1, 10, 2), (2, 20, 2), (0, 10, 4), (0, 20, 4)], Some(7));
+        let record =
+            genotype_with_extracted_reads(&mut test_repeat(), reads, &fast_phased_cli(3)).unwrap();
+        assert!(record.flags.contains("UNPHASED_FALLBACK"));
+        assert_eq!(record.ps, None);
+        assert_eq!(
+            record.support.0.parse::<usize>().unwrap() + record.support.1.parse::<usize>().unwrap(),
+            12
+        );
+        assert_eq!(allele_lengths(&record), (20, 40));
+    }
+
+    #[test]
+    fn phased_run_with_too_few_reads_in_all_is_a_no_call() {
+        let reads = sliced_reads(&[(1, 10, 1), (0, 20, 1)], Some(7));
+        let record =
+            genotype_with_extracted_reads(&mut test_repeat(), reads, &fast_phased_cli(3)).unwrap();
+        assert!(!record.flags.contains("UNPHASED_FALLBACK"));
+        assert_eq!(record.allele, (".".to_string(), ".".to_string()));
+    }
+
+    #[test]
+    fn phased_half_call_takes_precedence_over_pooling() {
+        // #34: haplotype 2 has no spanning reads but its reads clip at the repeat
+        let mut reads = sliced_reads(&[(1, 10, 4), (0, 20, 6)], Some(7));
+        reads.clipped[2] = vec![5000; 3];
+        let record =
+            genotype_with_extracted_reads(&mut test_repeat(), reads, &fast_phased_cli(3)).unwrap();
+        assert!(!record.flags.contains("UNPHASED_FALLBACK"));
+        assert_eq!(record.ps, Some(7));
+        assert_eq!(record.allele.1, ".");
     }
 }

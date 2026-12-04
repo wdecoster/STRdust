@@ -2,6 +2,27 @@
 
 All notable changes to STRdust are documented here.
 
+## [1.5.0]
+
+### Changed
+
+- **Phased runs genotype loci whose HP tags cannot be used, instead of reporting a no-call.**
+  Where `HP=1` or `HP=2` has fewer than `--support` reads (runs of homozygosity, gaps between
+  phase blocks), all reads, tagged and untagged, are now split into two alleles as with
+  `--unphased`; untagged reads were previously ignored. The call is unphased (`0/1`, no `PS`)
+  and flagged `UNPHASED_FALLBACK`. A haplotype whose reads clip at the repeat is still reported
+  as a half-call (`0|.`). With `--mode fast` such loci no longer fall back to `sensitive`
+  mode, since re-aligning cannot add HP tags; the bar is then the one `--unphased` uses.
+
+### Fixed
+
+- **HP tags from different phase sets were treated as the same haplotype.** `HP=1` in one
+  phase block need not be `HP=1` in the next, so at a locus near a block boundary reads of
+  different haplotypes could be pooled into one allele, and `PS` was taken from whichever read
+  came last. A locus is now genotyped with the phase set most of its HP-tagged primary reads
+  carry, and reads tagged in another phase set count as untagged (so they can still be used by
+  the fallback above). Tagged reads without a `PS` tag keep their HP.
+
 ## [1.4.3]
 
 ### Fixed
