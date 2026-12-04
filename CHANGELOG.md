@@ -11,7 +11,9 @@ All notable changes to STRdust are documented here.
   phase blocks), all reads, tagged and untagged, are now split into two alleles as with
   `--unphased`; untagged reads were previously ignored. The call is unphased (`0/1`, no `PS`)
   and flagged `UNPHASED_FALLBACK`. A haplotype whose reads clip at the repeat is still reported
-  as a half-call (`0|.`). With `--mode fast` such loci no longer fall back to `sensitive`
+  as a half-call (`0|.`). Where both haplotypes have enough tagged reads but too few of one
+  span the repeat (an allele too long for its reads), the locus stays a no-call: pooling would
+  let the other haplotype outvote it. With `--mode fast` such loci no longer fall back to `sensitive`
   mode, since re-aligning cannot add HP tags; the bar is then the one `--unphased` uses.
 
 ### Fixed
@@ -22,6 +24,10 @@ All notable changes to STRdust are documented here.
   came last. A locus is now genotyped with the phase set most of its HP-tagged primary reads
   carry, and reads tagged in another phase set count as untagged (so they can still be used by
   the fallback above). Tagged reads without a `PS` tag keep their HP.
+- **A read was counted twice when its supplementary or secondary alignment also covered the
+  locus.** Such an alignment is now left out when the read's primary alignment is at the same
+  locus, in phased and unphased runs alike, so it no longer adds to support or to the
+  clustering. Read names are now decoded from CRAM to recognise them.
 
 ## [1.4.3]
 

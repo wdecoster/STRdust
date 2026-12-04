@@ -473,13 +473,20 @@ pub fn genotype_with_extracted_reads(
                     all_ins.push(insertions2.join(":"));
                 }
                 None
+            } else if reads.tagged[1] >= args.support && reads.tagged[2] >= args.support {
+                // Both haplotypes have enough tagged reads, but too few of one span the repeat,
+                // typically an allele too long for its reads (with too few clipped reads for a
+                // half-call). Pooling would let the other haplotype's reads outvote it into a
+                // confident homozygous call, so this stays a no-call.
+                return Ok(missing(format!("{},{}", insertions1.len(), insertions2.len()), &flags));
             } else {
                 // A haplotype has fewer than --support tagged reads: the locus is in a run of
                 // homozygosity or a gap between phase blocks, where the phaser had no
                 // heterozygous variants to tag reads with, or most of its tagged reads came from
                 // another phase set than the main one and count as untagged (see
-                // call::collect_reads). The untagged reads would otherwise go unused while the locus is a no-call, so all
-                // reads are pooled and split by clustering, as with --unphased.
+                // call::collect_reads). The untagged reads would otherwise go unused while the
+                // locus is a no-call, so all reads are pooled and split by clustering, as with
+                // --unphased.
                 let (n1, n2) = (insertions1.len(), insertions2.len());
                 let insertions0 =
                     get_insertions(&reads.phase0, aligner.as_ref(), args, flanking, repeat);
@@ -1602,6 +1609,18 @@ mod tests {
             12
         );
         assert_eq!(allele_lengths(&record), (20, 40));
+    }
+
+    #[test]
+    fn phased_run_with_enough_tags_but_too_few_spanning_reads_is_a_no_call() {
+        // haplotype 2 has 10 tagged reads, of which only 2 span the repeat: the tags are fine,
+        // so its short count says nothing about phasing and the reads are not pooled
+        let mut reads = sliced_reads(&[(1, 10, 10), (2, 20, 2), (0, 10, 4)], Some(7));
+        reads.tagged[2] = 10;
+        let record =
+            genotype_with_extracted_reads(&mut test_repeat(), reads, &fast_phased_cli(3)).unwrap();
+        assert!(!record.flags.contains("UNPHASED_FALLBACK"));
+        assert_eq!(record.allele, (".".to_string(), ".".to_string()));
     }
 
     #[test]

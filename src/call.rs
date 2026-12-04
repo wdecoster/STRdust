@@ -293,7 +293,20 @@ fn collect_reads(
         }
     }
 
+    // A secondary or supplementary alignment whose read also has its primary alignment at
+    // the locus is the same molecule seen twice: it is left out, so that a read is counted
+    // once towards support and in the clustering. On its own it still reports the locus.
+    let primaries: std::collections::HashSet<&[u8]> = records()
+        .filter(|r| !r.is_secondary() && !r.is_supplementary())
+        .map(|r| r.qname())
+        .collect();
+
     for record in records() {
+        if (record.is_secondary() || record.is_supplementary())
+            && primaries.contains(record.qname())
+        {
+            continue;
+        }
         let phase = if pooled {
             0
         } else {

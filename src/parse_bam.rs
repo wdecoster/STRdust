@@ -345,7 +345,9 @@ pub fn create_bam_reader(bamf: &str, fasta: &str) -> bam::IndexedReader {
     if bamf.ends_with(".cram") {
         bam.set_cram_options(
             hts_sys::hts_fmt_option_CRAM_OPT_REQUIRED_FIELDS,
-            hts_sys::sam_fields_SAM_AUX
+            // QNAME to recognise a supplementary alignment whose primary is at the same locus
+            hts_sys::sam_fields_SAM_QNAME
+                | hts_sys::sam_fields_SAM_AUX
                 | hts_sys::sam_fields_SAM_MAPQ
                 | hts_sys::sam_fields_SAM_SEQ,
         )
