@@ -818,6 +818,9 @@ pub fn write_vcf_header(args: &Cli) {
         r#"##INFO=<ID=UNSPANNED_EXPANSION,Number=1,Type=Integer,Description="Number of reads ending in a large clip at the repeat that point to an allele the call does not contain: at a no-call, at an allele reported unresolved (e.g. 0|.) for lack of spanning reads, or more than 200 bp past the allele called for them, which is then likely too short">"#
     );
     println!(
+        r#"##INFO=<ID=UNSPANNED_LEN,Number=2,Type=Integer,Description="With UNSPANNED_EXPANSION: median and maximum length of the clips it counts, in bases, comparable to FRB. A clip is a lower bound on the length of the allele its read did not span: the median is a conservative size, the maximum the tightest bound, which a single stray clip can inflate">"#
+    );
+    println!(
         r#"##INFO=<ID=UNPHASED_FALLBACK,Number=0,Type=Flag,Description="Phased input, but the HP tags at this locus could not give both haplotypes --support reads (counting only the phase set most tagged reads carry): all reads, tagged and untagged, were split by clustering as with --unphased, so the genotype is unphased">"#
     );
     println!(

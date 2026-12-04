@@ -22,6 +22,9 @@ All notable changes to STRdust are documented here.
   underestimate). It used to be raised whenever `--support` reads clipped at the repeat, also
   next to alleles that spanning reads had already sized: on 27 pathogenic-panel samples it
   fired at 11 known expansions, 6 of which were already called in full.
+- **`UNSPANNED_LEN=<median>,<max>` gives a size with `UNSPANNED_EXPANSION`:** the median and
+  maximum length of the clips the flag counts, a lower bound on the length of the allele those
+  reads did not span (comparable to `FRB`). The flag used to give only a read count.
 - **A read the aligner split at the repeat no longer counts as clipped by the rest of the
   read.** When its supplementary piece (`SA` tag) resumes on the far side of the repeat, the
   read crossed it: its allele is estimated from the read bases between the two pieces, and it
