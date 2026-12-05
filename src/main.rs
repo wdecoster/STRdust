@@ -193,6 +193,12 @@ pub struct Cli {
     #[arg(long, value_enum, default_value_t = consensus::PoaTies::MedianLength, hide = true)]
     poa_ties: consensus::PoaTies,
 
+    // On HG002 stage B (fd7ff08, rescored from MRL): exact 96.61 -> 97.15 phased (+290 calls
+    // made exact, -62), STR 85.69 -> 87.81, VNTR 98.41 -> 98.69; unphased 92.70 -> 93.08.
+    /// Don't report two alleles that differ only in their consensus as homozygous
+    #[arg(long, default_value_t = false, hide = true)]
+    no_homozygous_snap: bool,
+
     /// Drop reads whose length is outside mean +/- this many standard deviations before the
     /// consensus (#36)
     #[arg(long, default_value_t = 2.0, hide = true)]

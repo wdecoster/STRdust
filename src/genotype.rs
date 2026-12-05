@@ -314,6 +314,65 @@ fn unspanned_info(clips: &[u32], support: usize) -> Option<String> {
     Some(format!("UNSPANNED_EXPANSION={};UNSPANNED_LEN={median},{max}", clips.len()))
 }
 
+/// How far apart two consensus lengths may be and still be snapped to one allele.
+const SNAP_MAX_DIFF: usize = 2;
+
+/// Report two called alleles as one when only their consensus sets them apart: their
+/// consensus lengths differ by at most [`SNAP_MAX_DIFF`] while the median read lengths of the
+/// two read groups are equal. In ONT homopolymers and short repeats a POA consensus easily
+/// runs a base longer or shorter than most of its reads, so two haplotypes with identical read
+/// lengths came out 1-2 bp apart (e.g. 16,15 for a 15/15 truth), or both a base off.
+///
+/// Both alleles then get the consensus whose length is that shared median: one of the two
+/// if either has it, else a consensus of both groups' reads together; if none has it, the
+/// call is left alone. On HG002 stage B, rescoring with the median read lengths this way
+/// made 290 calls exact and 62 wrong (exact 96.61 -> 97.15 phased, 92.70 -> 93.08 unphased).
+fn snap_homozygous(
+    consenses: &mut [crate::consensus::Consensus],
+    reads: [&[String]; 2],
+    repeat: &crate::repeats::RepeatInterval,
+    args: &Cli,
+) {
+    if args.no_homozygous_snap {
+        return;
+    }
+    let [first, second] = consenses else {
+        return;
+    };
+    let (Some(seq1), Some(seq2)) = (&first.seq, &second.seq) else {
+        return;
+    };
+    let median = first.median_length;
+    if second.median_length != median
+        || seq1.len().abs_diff(seq2.len()) > SNAP_MAX_DIFF
+        || seq1.len() == median && seq2.len() == median
+    {
+        return;
+    }
+    let seq = if seq1.len() == median {
+        seq1.clone()
+    } else if seq2.len() == median {
+        seq2.clone()
+    } else {
+        let pooled: Vec<String> = reads.concat();
+        match crate::consensus::consensus(
+            &pooled,
+            args.support,
+            args.consensus_reads,
+            repeat,
+            poa_scoring(args),
+        )
+        .seq
+        {
+            Some(seq) if seq.len() == median => seq,
+            _ => return,
+        }
+    };
+    debug!("{repeat}: one allele of {median} bp, not {} and {}", seq1.len(), seq2.len());
+    first.seq = Some(seq.clone());
+    second.seq = Some(seq);
+}
+
 /// POA scoring as configured on the command line.
 ///
 /// Costs are positive numbers, as poasta takes them.
@@ -514,6 +573,7 @@ pub fn genotype_with_extracted_reads(
                         )
                     });
                 }
+                snap_homozygous(&mut consenses, [&insertions1, &insertions2], repeat, args);
                 // each haplotype's clips against its own allele (all of them for an unresolved
                 // one), untagged clips against the longer allele
                 unspanned = [
@@ -629,6 +689,7 @@ pub fn genotype_with_extracted_reads(
                         repeat,
                         poa_scoring(args),
                     ));
+                    snap_homozygous(&mut consenses, [&phased.hap1, &phase2], repeat, args);
                     unspanned = unspanned_clips(&clipped, &[&consenses[0], &consenses[1]]);
                     if let Some(ref mut all_ins) = all_insertions {
                         all_ins.push(phased.hap1.join(":"));
@@ -1308,6 +1369,7 @@ mod tests {
             poa_mismatch: 3,
             poa_gap: 2,
             poa_ties: crate::consensus::PoaTies::MedianLength,
+            no_homozygous_snap: false,
             outlier_std_factor: 2.0,
             outlier_min_std: 2,
             dbscan_eps: crate::phase_insertions::DBSCAN_EPS,
@@ -1361,6 +1423,7 @@ mod tests {
             poa_mismatch: 3,
             poa_gap: 2,
             poa_ties: crate::consensus::PoaTies::MedianLength,
+            no_homozygous_snap: false,
             outlier_std_factor: 2.0,
             outlier_min_std: 2,
             dbscan_eps: crate::phase_insertions::DBSCAN_EPS,
@@ -1407,6 +1470,7 @@ mod tests {
             poa_mismatch: 3,
             poa_gap: 2,
             poa_ties: crate::consensus::PoaTies::MedianLength,
+            no_homozygous_snap: false,
             outlier_std_factor: 2.0,
             outlier_min_std: 2,
             dbscan_eps: crate::phase_insertions::DBSCAN_EPS,
@@ -1460,6 +1524,7 @@ mod tests {
             poa_mismatch: 3,
             poa_gap: 2,
             poa_ties: crate::consensus::PoaTies::MedianLength,
+            no_homozygous_snap: false,
             outlier_std_factor: 2.0,
             outlier_min_std: 2,
             dbscan_eps: crate::phase_insertions::DBSCAN_EPS,
@@ -1520,6 +1585,7 @@ mod tests {
             poa_mismatch: 3,
             poa_gap: 2,
             poa_ties: crate::consensus::PoaTies::MedianLength,
+            no_homozygous_snap: false,
             outlier_std_factor: 2.0,
             outlier_min_std: 2,
             dbscan_eps: crate::phase_insertions::DBSCAN_EPS,
@@ -1585,6 +1651,7 @@ mod tests {
             poa_mismatch: 3,
             poa_gap: 2,
             poa_ties: crate::consensus::PoaTies::MedianLength,
+            no_homozygous_snap: false,
             outlier_std_factor: 2.0,
             outlier_min_std: 2,
             dbscan_eps: crate::phase_insertions::DBSCAN_EPS,
@@ -1746,6 +1813,46 @@ mod tests {
                 .flags
                 .contains("UNSPANNED_EXPANSION=1;UNSPANNED_LEN=150,150")
         );
+    }
+
+    fn called(len: usize, median: usize) -> crate::consensus::Consensus {
+        crate::consensus::Consensus {
+            seq: Some("A".repeat(len)),
+            median_length: median,
+            support: 10,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn alleles_apart_only_in_their_consensus_are_snapped_to_one() {
+        let (repeat, args) = (test_repeat(), fast_phased_cli(3));
+        let none: [&[String]; 2] = [&[], &[]];
+        let lengths = |c: &[crate::consensus::Consensus]| {
+            (c[0].seq.as_ref().unwrap().len(), c[1].seq.as_ref().unwrap().len())
+        };
+        // 16,15 with both read groups at a median of 15: one allele, the one of 15
+        let mut c = [called(16, 15), called(15, 15)];
+        snap_homozygous(&mut c, none, &repeat, &args);
+        assert_eq!(lengths(&c), (15, 15));
+        // medians apart: a real difference, left alone
+        let mut c = [called(16, 16), called(15, 15)];
+        snap_homozygous(&mut c, none, &repeat, &args);
+        assert_eq!(lengths(&c), (16, 15));
+        // consensus lengths too far apart, left alone
+        let mut c = [called(18, 15), called(15, 15)];
+        snap_homozygous(&mut c, none, &repeat, &args);
+        assert_eq!(lengths(&c), (18, 15));
+        // both a base long: the reads of both groups together give the median length
+        let reads: Vec<String> = vec!["A".repeat(15); 6];
+        let mut c = [called(16, 15), called(16, 15)];
+        snap_homozygous(&mut c, [&reads[..3], &reads[3..]], &repeat, &args);
+        assert_eq!(lengths(&c), (15, 15));
+        // and the switch turns it off
+        let off = Cli { no_homozygous_snap: true, ..fast_phased_cli(3) };
+        let mut c = [called(16, 15), called(15, 15)];
+        snap_homozygous(&mut c, none, &repeat, &off);
+        assert_eq!(lengths(&c), (16, 15));
     }
 
     #[test]

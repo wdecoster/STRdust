@@ -22,6 +22,13 @@ All notable changes to STRdust are documented here.
   underestimate). It used to be raised whenever `--support` reads clipped at the repeat, also
   next to alleles that spanning reads had already sized: on 27 pathogenic-panel samples it
   fired at 11 known expansions, 6 of which were already called in full.
+- **Two alleles that only their consensus sets apart are reported as one.** When the
+  consensus lengths of the two alleles differ by at most 2 bp but their read groups have the
+  same median read length, both get the consensus of that length. In ONT homopolymers and
+  short repeats a consensus easily runs a base off most of its reads, so homozygous loci were
+  called heterozygous 1-2 bp apart, the main reason inquiSTR was more often exact at STRs. On
+  HG002 (rescored from the median read lengths): exact 96.61% -> 97.15% phased (STR 85.7% ->
+  87.8%, VNTR 98.4% -> 98.7%), 92.70% -> 93.08% unphased.
 - **Clipped bases aligned elsewhere no longer count as an unspanned allele.** A clip at the
   repeat counts only up to the first supplementary alignment (MAPQ ≥ 20, away from the repeat)
   that places the rest of the read elsewhere, and not at all if less than 100 bp remains. On
