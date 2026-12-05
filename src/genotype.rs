@@ -664,6 +664,14 @@ pub fn genotype_with_extracted_reads(
                     args.dbscan_eps,
                     args.dbscan_length_weight,
                 ),
+                crate::PhasingStrategy::Combined => crate::phase_insertions::split_combined(
+                    &insertions,
+                    repeat,
+                    args.find_outliers,
+                    args.min_haplotype_fraction,
+                    args.support,
+                    args.dbscan_eps,
+                ),
                 // 'both' reports the Ward call; DBSCAN is run separately below for QC discordance.
                 crate::PhasingStrategy::Both => crate::phase_insertions::split(
                     &insertions,
@@ -962,6 +970,14 @@ fn genotype_repeat(
                 args.support,
                 args.dbscan_eps,
                 args.dbscan_length_weight,
+            ),
+            crate::PhasingStrategy::Combined => crate::phase_insertions::split_combined(
+                &insertions,
+                repeat,
+                args.find_outliers,
+                args.min_haplotype_fraction,
+                args.support,
+                args.dbscan_eps,
             ),
             // 'both' reports the Ward call; DBSCAN is run separately below for QC discordance.
             crate::PhasingStrategy::Both => crate::phase_insertions::split(

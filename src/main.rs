@@ -41,6 +41,10 @@ pub enum PhasingStrategy {
     /// QC mode: report the Ward call but additionally run DBSCAN and flag substantial
     /// length discordance (DISCORDANT_LENGTH / DBSCAN_RB) for review.
     Both,
+    /// Experimental (#42): DBSCAN on k-mer composition alone separates alleles of different
+    /// sequence; where it finds a single composition, Ward splits by length as usual.
+    #[value(hide = true)]
+    Combined,
 }
 
 /// What to optimise when deciding whether an allele counts as reference.

@@ -4,6 +4,13 @@ All notable changes to STRdust are documented here.
 
 ## [1.5.0]
 
+### Added
+
+- **Experimental, hidden: `--unphased combined` (#42).** DBSCAN on k-mer composition alone
+  separates alleles that differ in sequence; where it finds a single composition, Ward splits
+  the reads by length as with `--unphased ward`. Under evaluation against `ward` on HG002 and
+  the pathogenic panel.
+
 ### Changed
 
 - **Phased runs genotype loci whose HP tags cannot be used, instead of reporting a no-call.**
