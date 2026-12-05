@@ -424,9 +424,9 @@ pub fn split_combined(
         debug!("{repeat}: alleles differ in composition, split by DBSCAN");
         return by_composition;
     }
-    let mut by_length = split(insertions, repeat, check_outliers, min_haplotype_fraction, support);
-    by_length.n_clusters = by_composition.n_clusters;
-    by_length
+    // NCLUSTERS is only reported where composition made the call, so wherever Ward does the
+    // output is the same as with --unphased ward
+    split(insertions, repeat, check_outliers, min_haplotype_fraction, support)
 }
 
 fn find_roots(
