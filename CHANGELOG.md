@@ -22,6 +22,11 @@ All notable changes to STRdust are documented here.
   underestimate). It used to be raised whenever `--support` reads clipped at the repeat, also
   next to alleles that spanning reads had already sized: on 27 pathogenic-panel samples it
   fired at 11 known expansions, 6 of which were already called in full.
+- **Clipped bases aligned elsewhere no longer count as an unspanned allele.** A clip at the
+  repeat counts only up to the first supplementary alignment (MAPQ ≥ 20, away from the repeat)
+  that places the rest of the read elsewhere, and not at all if less than 100 bp remains. On
+  HG002, `UNSPANNED_EXPANSION` fired at five short, fully spanned loci with clips of 15-220 kb:
+  chimeric reads or neighbouring rearrangements, not expansions.
 - **`UNSPANNED_LEN=<median>,<max>` gives a size with `UNSPANNED_EXPANSION`:** the median and
   maximum length of the clips the flag counts, a lower bound on the length of the allele those
   reads did not span (comparable to `FRB`). The flag used to give only a read count.
