@@ -405,30 +405,6 @@ pub fn split_dbscan(
     }
 }
 
-/// Experimental strategy (#42): DBSCAN on k-mer composition alone (no length axis), then
-/// Ward on length. Alleles that differ in sequence (motif interruptions, a different motif)
-/// form separate composition clusters, and the two largest are the two alleles, with the
-/// rest as outliers, as with [`split_dbscan`]. Where composition finds a single cluster (an
-/// ordinary locus whose alleles differ only in length) or none, all reads are split by
-/// [`split`], exactly as with `--unphased ward`.
-pub fn split_combined(
-    insertions: &Vec<String>,
-    repeat: &crate::repeats::RepeatInterval,
-    check_outliers: bool,
-    min_haplotype_fraction: f32,
-    support: usize,
-    eps: f64,
-) -> SplitSequences {
-    let by_composition = split_dbscan(insertions, repeat, check_outliers, support, eps, 0.0);
-    if by_composition.hap2.is_some() {
-        debug!("{repeat}: alleles differ in composition, split by DBSCAN");
-        return by_composition;
-    }
-    let mut by_length = split(insertions, repeat, check_outliers, min_haplotype_fraction, support);
-    by_length.n_clusters = by_composition.n_clusters;
-    by_length
-}
-
 fn find_roots(
     top_root: usize,
     cluster_to_subclusters: &HashMap<usize, (usize, usize)>,
@@ -652,49 +628,6 @@ mod tests {
             find_median(&hap2),
             n_outliers
         );
-    }
-
-    #[cfg(test)]
-    fn test_interval() -> crate::repeats::RepeatInterval {
-        crate::repeats::RepeatInterval {
-            chrom: "chr7".into(),
-            start: 154654404,
-            end: 154654432,
-            created: None,
-            id: None,
-        }
-    }
-
-    #[test]
-    fn test_split_combined_separates_alleles_of_one_length_by_composition() {
-        // AAGGG and AAAAG alleles of the same length (RFC1), 4 reads each: composition alone
-        // tells them apart
-        let mut insertions = vec!["AAGGG".repeat(12); 4];
-        insertions.extend(vec!["AAAAG".repeat(12); 4]);
-        insertions[1].replace_range(20..21, "T");
-        insertions[6].replace_range(30..31, "C");
-        let s = split_combined(&insertions, &test_interval(), false, 0.1, 3, 0.4);
-        let hap2 = s.hap2.expect("expected two alleles");
-        let motif = |reads: &[String]| reads.iter().all(|r| r.starts_with("AAGGG"));
-        assert!(motif(&s.hap1) != motif(&hap2), "each allele has one motif");
-        assert_eq!(s.hap1.len(), 4);
-        assert_eq!(hap2.len(), 4);
-    }
-
-    #[test]
-    fn test_split_combined_is_ward_where_composition_is_one() {
-        // one motif, two lengths: composition finds one cluster, so the call is Ward's
-        let mut insertions = vec!["CAG".repeat(10); 4];
-        insertions.extend(vec!["CAG".repeat(20); 4]);
-        let combined = split_combined(&insertions, &test_interval(), false, 0.1, 3, 0.4);
-        let ward = split(&insertions, &test_interval(), false, 0.1, 3);
-        let lengths = |s: &SplitSequences| {
-            let mut l = vec![find_median(&s.hap1), s.hap2.as_ref().map_or(0, find_median)];
-            l.sort_unstable();
-            l
-        };
-        assert_eq!(lengths(&combined), lengths(&ward));
-        assert_eq!(lengths(&combined), vec![30, 60]);
     }
 
     #[test]
