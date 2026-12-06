@@ -27,13 +27,8 @@ All notable changes to STRdust are documented here.
   same median read length, both get the consensus of that length. In ONT homopolymers and
   short repeats a consensus easily runs a base off most of its reads, so homozygous loci were
   called heterozygous 1-2 bp apart, the main reason inquiSTR was more often exact at STRs. On
-  HG002 (rescored from the median read lengths): exact 96.61% -> 97.15% phased (STR 85.7% ->
-  87.8%, VNTR 98.4% -> 98.7%), 92.70% -> 93.08% unphased.
-- **Clipped bases aligned elsewhere no longer count as an unspanned allele.** A clip at the
-  repeat counts only up to the first supplementary alignment (MAPQ ≥ 20, away from the repeat)
-  that places the rest of the read elsewhere, and not at all if less than 100 bp remains. On
-  HG002, `UNSPANNED_EXPANSION` fired at five short, fully spanned loci with clips of 15-220 kb:
-  chimeric reads or neighbouring rearrangements, not expansions.
+  HG002: exact 96.61% -> 97.15% phased (STR 85.7% -> 87.7%, VNTR 98.4% -> 98.7%), 92.70% ->
+  92.74% unphased.
 - **`UNSPANNED_LEN=<median>,<max>` gives a size with `UNSPANNED_EXPANSION`:** the median and
   maximum length of the clips the flag counts, a lower bound on the length of the allele those
   reads did not span (comparable to `FRB`). The flag used to give only a read count.
