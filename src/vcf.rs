@@ -146,6 +146,7 @@ impl VCFRecord {
                     &allele1.seq,
                     &allele2.seq,
                     similarity_rule(args),
+                    !args.no_allele_merge,
                 );
                 debug!(
                     "Genotype result for {repeat}: {}|{} (ref len: {}, allele1 len: {}, allele2 len: {})",
@@ -474,6 +475,7 @@ fn determine_genotypes(
     allele1: &str,
     allele2: &str,
     rule: SimilarityRule,
+    merge_similar: bool,
 ) -> (String, String) {
     // STR genotyping logic with clear decision matrix
     //
@@ -520,7 +522,14 @@ fn determine_genotypes(
 
         // Neither matches reference - now we need to check if they're similar to each other
         (false, false) => {
-            if are_alleles_similar(allele1, allele2) {
+            // without merging only identical sequences are one allele, so a second allele
+            // that differs by an SNV keeps its own sequence in ALT instead of being dropped
+            let same = if merge_similar {
+                are_alleles_similar(allele1, allele2)
+            } else {
+                allele1 == allele2
+            };
+            if same {
                 ("1", "1") // Similar to each other
             } else {
                 ("1", "2") // Different from each other
@@ -907,6 +916,7 @@ fn test_cli() -> Cli {
         poa_gap: 2,
         poa_ties: crate::consensus::PoaTies::MedianLength,
         no_homozygous_snap: false,
+        no_allele_merge: false,
         outlier_std_factor: 2.0,
         outlier_min_std: 2,
         dbscan_eps: crate::phase_insertions::DBSCAN_EPS,
@@ -957,6 +967,7 @@ fn test_write_vcf_header_from_name() {
         poa_gap: 2,
         poa_ties: crate::consensus::PoaTies::MedianLength,
         no_homozygous_snap: false,
+        no_allele_merge: false,
         outlier_std_factor: 2.0,
         outlier_min_std: 2,
         dbscan_eps: crate::phase_insertions::DBSCAN_EPS,
@@ -1008,7 +1019,7 @@ fn test_determine_genotypes() {
     let allele1 = "ATCATCATCATC";
     let allele2 = "ATCATCATCATC";
     let (genotype1, genotype2) =
-        determine_genotypes(repeat_ref_sequence, allele1, allele2, SimilarityRule::default());
+        determine_genotypes(repeat_ref_sequence, allele1, allele2, SimilarityRule::default(), true);
     assert_eq!(genotype1, "0");
     assert_eq!(genotype2, "0");
 }
@@ -1019,7 +1030,7 @@ fn test_determine_genotypes2() {
     let allele1 = "ATCATCATCATC";
     let allele2 = "ATCATCATCATG";
     let (genotype1, genotype2) =
-        determine_genotypes(repeat_ref_sequence, allele1, allele2, SimilarityRule::default());
+        determine_genotypes(repeat_ref_sequence, allele1, allele2, SimilarityRule::default(), true);
     assert_eq!(genotype1, "0");
     assert_eq!(genotype2, "1");
 }
@@ -1030,7 +1041,7 @@ fn test_determine_genotypes3() {
     let allele1 = "ATCATCATCATCATCATCATCATCATCATCATCATCATCATCATCATC";
     let allele2 = "ATCATCATCATCATCATCATCATCATCATCATCATCATCATCATCATCATCATCATCATG";
     let (genotype1, genotype2) =
-        determine_genotypes(repeat_ref_sequence, allele1, allele2, SimilarityRule::default());
+        determine_genotypes(repeat_ref_sequence, allele1, allele2, SimilarityRule::default(), true);
     assert_eq!(genotype1, "1");
     assert_eq!(genotype2, "0");
 }
@@ -1041,7 +1052,7 @@ fn test_determine_genotypes4() {
     let allele1 = "GGAGGAGGAGGAGGAGGAGGAGGA";
     let allele2 = "GGAGGAGGAGGAGGAGGAGGAGGAAGGAGGAGGAGGAGGAGGAGGA";
     let (genotype1, genotype2) =
-        determine_genotypes(repeat_ref_sequence, allele1, allele2, SimilarityRule::default());
+        determine_genotypes(repeat_ref_sequence, allele1, allele2, SimilarityRule::default(), true);
     assert_eq!(genotype1, "1");
     assert_eq!(genotype2, "2");
 }
@@ -1052,7 +1063,7 @@ fn test_determine_genotypes5() {
     let allele1 = "GGAGGAGGAGGAGGAGGAGGAGGAAGGAGGAGGAGGAGGAGGAGGA";
     let allele2 = "GGAGGAGGAGGAGGAGGAGGAGGAAGGAGGAGGAGGAGGAGGAGGA";
     let (genotype1, genotype2) =
-        determine_genotypes(repeat_ref_sequence, allele1, allele2, SimilarityRule::default());
+        determine_genotypes(repeat_ref_sequence, allele1, allele2, SimilarityRule::default(), true);
     assert_eq!(genotype1, "1");
     assert_eq!(genotype2, "1");
 }
@@ -1063,7 +1074,7 @@ fn test_determine_genotypes6() {
     let allele1 = "GGAGGAGGAGGAGGAGGAGGAGGAAGGAGGAGGAGGAGGAGGAGGA";
     let allele2 = "GGAGGAGGAGGAGGAGGAGGAGGAAGGAGGAGGAGGAGGAGGAGTA";
     let (genotype1, genotype2) =
-        determine_genotypes(repeat_ref_sequence, allele1, allele2, SimilarityRule::default());
+        determine_genotypes(repeat_ref_sequence, allele1, allele2, SimilarityRule::default(), true);
     assert_eq!(genotype1, "1");
     assert_eq!(genotype2, "1");
 }
@@ -1074,9 +1085,34 @@ fn test_determine_genotypes7() {
     let allele1 = "GGAGGAGGAGGAGGAGGAGGAGGAAGGAGGAGGAGGAGGAGGAGGA";
     let allele2 = ".";
     let (genotype1, genotype2) =
-        determine_genotypes(repeat_ref_sequence, allele1, allele2, SimilarityRule::default());
+        determine_genotypes(repeat_ref_sequence, allele1, allele2, SimilarityRule::default(), true);
     assert_eq!(genotype1, "1");
     assert_eq!(genotype2, ".");
+}
+
+#[test]
+fn alleles_differing_by_an_snv_stay_two_alleles_without_merging() {
+    let reference = "AACCTGCTGC".repeat(20); // 200 bp
+    let mut a1 = "AACCTGCTGC".repeat(24); // 240 bp: clearly not reference
+    let mut a2 = a1.clone();
+    a2.replace_range(100..101, "G"); // one substitution: 1 of 240 edits
+    let rule = SimilarityRule { max_edits: 0, divisor: 20, inclusive: false };
+    assert_eq!(determine_genotypes(&reference, &a1, &a2, rule, true), ("1".into(), "1".into()));
+    assert_eq!(determine_genotypes(&reference, &a1, &a2, rule, false), ("1".into(), "2".into()));
+    a1.clone_from(&a2);
+    assert_eq!(determine_genotypes(&reference, &a1, &a2, rule, false), ("1".into(), "1".into()));
+    // with max_edits 0 an allele one substitution from the reference is no longer reference
+    let mut snv = reference.clone();
+    snv.replace_range(50..51, "G");
+    assert_eq!(
+        determine_genotypes(&reference, &reference, &snv, rule, false),
+        ("0".into(), "1".into())
+    );
+    let balanced = SimilarityRule { max_edits: -1, divisor: 50, inclusive: false };
+    assert_eq!(
+        determine_genotypes(&reference, &reference, &snv, balanced, true),
+        ("0".into(), "0".into())
+    );
 }
 
 #[test]

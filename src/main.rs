@@ -199,6 +199,12 @@ pub struct Cli {
     #[arg(long, default_value_t = false, hide = true)]
     no_homozygous_snap: bool,
 
+    /// Report two non-reference alleles as homozygous (1|1) only when their sequences are
+    /// identical, rather than within 5% edit distance, so the second allele's sequence is
+    /// not replaced by the first's. Experimental, for the exact-sequence benchmark
+    #[arg(long, default_value_t = false, hide = true)]
+    no_allele_merge: bool,
+
     /// Drop reads whose length is outside mean +/- this many standard deviations before the
     /// consensus (#36)
     #[arg(long, default_value_t = 2.0, hide = true)]
