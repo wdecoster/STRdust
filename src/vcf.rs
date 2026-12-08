@@ -146,7 +146,7 @@ impl VCFRecord {
                     &allele1.seq,
                     &allele2.seq,
                     similarity_rule(args),
-                    !args.no_allele_merge,
+                    args.merge_similar_alleles,
                 );
                 debug!(
                     "Genotype result for {repeat}: {}|{} (ref len: {}, allele1 len: {}, allele2 len: {})",
@@ -916,7 +916,7 @@ fn test_cli() -> Cli {
         poa_gap: 2,
         poa_ties: crate::consensus::PoaTies::MedianLength,
         no_homozygous_snap: false,
-        no_allele_merge: false,
+        merge_similar_alleles: false,
         outlier_std_factor: 2.0,
         outlier_min_std: 2,
         dbscan_eps: crate::phase_insertions::DBSCAN_EPS,
@@ -967,7 +967,7 @@ fn test_write_vcf_header_from_name() {
         poa_gap: 2,
         poa_ties: crate::consensus::PoaTies::MedianLength,
         no_homozygous_snap: false,
-        no_allele_merge: false,
+        merge_similar_alleles: false,
         outlier_std_factor: 2.0,
         outlier_min_std: 2,
         dbscan_eps: crate::phase_insertions::DBSCAN_EPS,

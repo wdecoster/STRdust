@@ -48,7 +48,7 @@ SPECIFY ONE OF:
 
 OPTIONS:
     -m, --minlen <MINLEN>              minimal length of an insertion at the junction to count towards the allele [default: 4]
-        --priority <PRIORITY>          'expanded', 'sensitive', 'balanced' or 'precise' [default: balanced]
+        --priority <PRIORITY>          'expanded', 'sensitive', 'balanced' or 'precise' [default: sensitive]
     -s, --support <SUPPORT>            minimal number of supporting reads per haplotype [default: 3]
         --mapq <MAPQ>                  minimum mapping quality of a read to be used [default: 10]
     -t, --threads <THREADS>            Number of parallel threads to use [default: 1]
@@ -151,7 +151,7 @@ Example output:
 ##FORMAT=<ID=LPSM,Number=.,Type=String,Description="Repeat unit of the longest pure segment of each allele">
 #CHROM  POS     ID      REF     ALT     QUAL    FILTER  INFO    FORMAT  small-test-phased
 chr7    153857298       .       ATGTGTCCTTAGAACTCAAAGGTTTTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCAGCATGTGTATATAAAATTGCTGGTGCTAG   ATGTGTCCTTAGAACTCAAAGGTTTTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCAGCATGTGTATATAAAATTGCTGGTGCTAG,ATGTGTCCTTAGAACTCAAAGGTTTTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCAGCATGTGTATATAAAATTGCTGGTGCTAG       .       .       END=153857390;STDEV=5,4 GT:RB:FRB:MRL:SUP:SC:MOT:LPS:LPSM:PS 1|2:-2,8:91,101:-2,6:12,7:0,0:TC,TC:36,46:TC,TC:153459686
-chr7    154408769       .       TTTTTTTTTTTTCTGACCTTGAATCATTTATTTATAT   TTTTTTTTTTCTGACCTTGAATCATTTATTTATAT     .       .       IMPRECISE_LENGTH;END=154408805;STDEV=8,2        GT:RB:FRB:MRL:SUP:SC:MOT:LPS:LPSM:PS 0|1:0,-2:37,35:-2,-2:16,9:0,0:T,.:12,.:T,.:154171673
+chr7    154408769       .       TTTTTTTTTTTTCTGACCTTGAATCATTTATTTATAT   TTTTTTTTTTCTGACCTTGAATCATTTATTTATAT     .       .       IMPRECISE_LENGTH;END=154408805;STDEV=8,2        GT:RB:FRB:MRL:SUP:SC:MOT:LPS:LPSM:PS    1|1:-2,-2:35,35:-2,-2:16,9:0,0:.,.:.,.:.,.:154171673
 ```
 
 ### How a record represents the repeat
@@ -219,15 +219,25 @@ the measured allele lengths in `RB`, `FRB` and `MRL` are byte-identical under al
 if you work from the lengths rather than the genotype these change nothing for you.
 `expanded` is different in kind and is described below.
 
-Measured on 10,000 randomly sampled loci of the adotto v1.2.1 catalog against the GIAB HG002
-tandem-repeat truth set, ~30x ONT. Recall and precision are over loci whose truth genotype is
-non-reference — that is, "did we report this polymorphic locus as polymorphic":
+`sensitive` (the default since v1.6.0) reports an allele as reference only when its
+sequence is identical to the reference, so SNVs and interruptions inside the repeat appear in
+`GT` and `ALT`. `balanced` reports alleles within 2% of the reference length as reference, and
+`precise` within 5%: they absorb small consensus errors, but also real SNVs in longer repeats,
+whose allele is then written as the reference sequence.
 
-| `--priority` | recall | precision | F1 |
+Measured on HG002 (ONT R10, one flow cell, phased, 42,402 loci of the TR benchmark catalog) against
+allele sequences from the T2T Q100 assembly:
+
+| `--priority` | exact length | exact sequence | exact sequence, VNTR |
 |---|---|---|---|
-| `sensitive` | 99.0% | 54.2% | 70.1 |
-| `balanced` (default) | 85.5% | 58.7% | 69.6 |
-| `precise` | 39.9% | 91.8% | 55.7 |
+| `sensitive` (default) | 97.15% | 96.57% | 98.11% |
+| `balanced` (default before v1.6.0) | 97.15% | 91.88% | 92.65% |
+
+Lengths are the same under both. Of the 35,749 loci where both haplotypes equal the
+reference, 33 gained a false variant from consensus noise under `sensitive`, against about
+2,000 loci where a real variant was no longer dropped. Since v1.6.0 two non-reference alleles
+are also reported as one (`1|1`) only when their sequences are identical; before, alleles
+within 5% edit distance were merged and the second allele's own sequence was dropped.
 
 `expanded` is the fourth setting and differs in kind from the other three: it **changes
 which loci are genotyped**, not just how the result is labelled. Loci whose reads all look
@@ -243,10 +253,9 @@ lengths — often by supplying them where the consensus path would have produced
 since a locus the check answers is a locus that is never left as a no-call. Use it when the
 question is "is there an expansion here", not "exactly how long is this allele".
 
-Use `sensitive` when a missed locus is worse than a false one — screening, or any workflow
-where candidates are reviewed downstream. Use `precise` when every reported variant will be
-taken at face value. `balanced` is the default because it has essentially the same F1 as
-`sensitive` with materially better precision.
+Use `balanced` or `precise` if only length changes should count as variants and a SNV inside
+a repeat should be reported as reference; the lengths in `RB`, `FRB` and `MRL` are the same
+either way.
 
 These figures are from one sample and one chemistry; the ordering should carry over, the
 absolute numbers should not be quoted as universal. They also describe *genotype* calls, not

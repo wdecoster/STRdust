@@ -2,6 +2,29 @@
 
 All notable changes to STRdust are documented here.
 
+## [1.6.0]
+
+### Changed
+
+- **The default `--priority` is now `sensitive`: an allele is reported as reference only when
+  its sequence is identical to the reference.** Under `balanced`, the default until now, an
+  allele within 2% of the reference length was reported as reference and its consensus was
+  replaced by the reference sequence, so real SNVs and interruptions in repeats of 100 bp and
+  longer were dropped from `GT` and `ALT`. On HG002 (phased, 42,402 loci, T2T assembly truth)
+  this lifts exact sequence from 91.9% to 95.8%, with 33 hom-ref loci gaining a false variant
+  against 1,715 fixed. Unphased: 87.7% -> 91.6%. The lengths in `RB`, `FRB` and `MRL`, half-calls
+  and all INFO flags are unchanged; only `GT` and `ALT` differ. Expect more non-reference
+  genotypes at loci with SNVs inside the repeat. `--priority balanced` restores the old labels.
+- **Two non-reference alleles are reported as one (`1|1`) only when their sequences are
+  identical.** Alleles within 5% edit distance used to be merged, writing the first allele's
+  sequence for both, so the second allele's SNV (or a few bases of length difference) was lost
+  from `ALT` while `FRB` still showed its own length. Together with the new default: exact
+  sequence 96.6% phased (VNTR 92.7% -> 98.1%). The hidden `--merge-similar-alleles` restores
+  the old behaviour.
+- On the 27-sample pathogenic panel, genotype labels changed in about 230 of 5,643 records and
+  nothing else did: every allele length, half-call and `UNSPANNED_EXPANSION` flag is identical
+  to v1.5.0.
+
 ## [1.5.0]
 
 ### Changed

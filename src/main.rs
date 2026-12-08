@@ -50,9 +50,11 @@ pub enum Priority {
     /// look near-reference are reported as reference without being genotyped, which is
     /// faster and costs resolution below ~3 bases. Long expansions are unaffected.
     Expanded,
-    /// Report a variant unless the allele matches the reference exactly. Highest recall.
+    /// Report a variant unless the allele matches the reference exactly, so SNVs and
+    /// interruptions inside the repeat are reported too. The default.
     Sensitive,
-    /// Tolerate 2% of the reference length. Best balance of recall and precision.
+    /// Report an allele within 2% of the reference length as reference (the default before
+    /// v1.6.0). Absorbs small consensus errors, but also real SNVs in longer repeats.
     Balanced,
     /// Require a clear difference before reporting a variant. Highest precision.
     Precise,
@@ -131,7 +133,7 @@ pub struct Cli {
     /// finding (every read matched the reference length) rather than a placeholder, but SUP
     /// and SC are '.' because no consensus was built. Faster, and it gives up resolution
     /// below ~3 bases; long expansions are unaffected
-    #[arg(long, value_enum, default_value_t = Priority::Balanced)]
+    #[arg(long, value_enum, default_value_t = Priority::Sensitive)]
     priority: Priority,
 
     // The three --ref-* knobs below are how --priority's three settings were derived, and
@@ -142,6 +144,11 @@ pub struct Cli {
     //     divisor 50 (2% of REF) 85.5 / 58.7 / 69.6   -> priority balanced
     //     divisor 20, inclusive  39.9 / 91.8 / 55.7   -> priority precise
     //     divisor 20, strict     52.1 / 83.0 / 64.0   <- the old default, on no frontier
+    // That truth judged genotypes by length only, so a real SNV inside a repeat counted as a
+    // false positive. Against the sequence-resolved T2T truth (HG002 stage B, phased, 42,402
+    // loci, v1.6.0) max_edits 0 is clearly better: exact sequence 91.9% -> 95.8% (96.6%
+    // without the 1|1 merge), with 33 hom-ref loci gaining a false variant against 1,715
+    // fixed, and lengths unchanged. Hence the default moved from balanced to sensitive.
     // Note `inclusive` LOOSENS the rule (more alleles called reference), which is the
     // opposite of what the name suggests on first reading.
     /// Fixed edit distance an allele may differ from the reference and still be reported
@@ -199,11 +206,13 @@ pub struct Cli {
     #[arg(long, default_value_t = false, hide = true)]
     no_homozygous_snap: bool,
 
-    /// Report two non-reference alleles as homozygous (1|1) only when their sequences are
-    /// identical, rather than within 5% edit distance, so the second allele's sequence is
-    /// not replaced by the first's. Experimental, for the exact-sequence benchmark
+    // Before v1.6.0 two non-reference alleles within 5% edit distance were reported as 1|1
+    // with the first allele's sequence only, dropping a real SNV (or a few bases of length)
+    // from the second; on HG002 stage B turning that off took exact sequence 95.8 -> 96.6.
+    /// Report two non-reference alleles within 5% edit distance of each other as one (1|1),
+    /// as before v1.6.0, instead of only identical ones
     #[arg(long, default_value_t = false, hide = true)]
-    no_allele_merge: bool,
+    merge_similar_alleles: bool,
 
     /// Drop reads whose length is outside mean +/- this many standard deviations before the
     /// consensus (#36)
@@ -405,4 +414,18 @@ fn init() {
 fn verify_app() {
     use clap::CommandFactory;
     Cli::command().debug_assert()
+}
+
+#[test]
+fn defaults_report_every_difference_from_the_reference() {
+    use clap::Parser;
+    let args = Cli::parse_from([
+        "STRdust",
+        "test_data/chr7.fa.gz",
+        "test_data/small-test-phased.bam",
+        "-r",
+        "chr7:100-200",
+    ]);
+    assert_eq!(args.priority, Priority::Sensitive);
+    assert!(!args.merge_similar_alleles);
 }
