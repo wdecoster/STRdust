@@ -15,6 +15,8 @@ pub mod motif;
 pub mod parse_bam;
 pub mod phase_insertions;
 pub mod repeats;
+pub mod sex;
+pub mod untagged;
 pub mod utils;
 pub mod vcf;
 
@@ -268,15 +270,22 @@ pub struct Cli {
     #[arg(long, value_name = "STRATEGY", value_enum)]
     unphased: Option<PhasingStrategy>,
 
-    /// Identify poorly supported outlier expansions (only with --unphased)
-    #[arg(long, default_value_t = false)]
+    /// No effect since v1.7.0, kept so existing commands keep working: the reads behind
+    /// EXPANSION_OUTLIER are now always reported in OUTLIERS, phased runs included
+    #[arg(long, default_value_t = false, hide = true)]
     find_outliers: bool,
+
+    /// The sample's share of reads without an HP tag, measured before genotyping a phased run
+    /// (see untagged.rs); not a command-line option
+    #[arg(skip = untagged::DEFAULT_BASELINE)]
+    untagged_baseline: f64,
 
     /// Minimum fraction of reads required for a cluster to be considered a haplotype (only with --unphased)
     #[arg(long, default_value_t = 0.1)]
     min_haplotype_fraction: f32,
 
-    /// comma-separated list of haploid (sex) chromosomes
+    /// comma-separated list of haploid (sex) chromosomes, or 'infer' to decide from the
+    /// depth of chrX and chrY relative to the autosomes (takes seconds)
     #[arg(long)]
     haploid: Option<String>,
 
@@ -380,9 +389,20 @@ fn is_file(pathname: &str) -> Result<String, String> {
 fn main() {
     env_logger::init();
     let matches = Cli::command().get_matches();
-    let args = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    if args.find_outliers && !args.is_unphased() {
-        warn!("--find-outliers is only effective with --unphased");
+    let mut args = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if args.haploid.as_deref() == Some("infer") {
+        utils::check_files_exist(&args);
+        args.haploid = sex::infer_haploid(&args.bam, &args.fasta);
+    }
+    if !args.is_unphased() {
+        utils::check_files_exist(&args);
+        args.untagged_baseline = untagged::untagged_baseline(&args.bam, &args.fasta, args.mapq);
+    }
+    if args.find_outliers {
+        warn!(
+            "--find-outliers is deprecated and has no effect: since v1.7.0 the reads behind \
+             EXPANSION_OUTLIER are always reported in OUTLIERS, in phased runs as well"
+        );
     }
     if args.haploid.is_some() {
         warn!(

@@ -803,7 +803,7 @@ pub fn write_vcf_header(args: &Cli) {
         r#"##INFO=<ID=SEQS,Number=1,Type=String,Description="Sequences supporting the two alleles">"#
     );
     println!(
-        r#"##INFO=<ID=OUTLIERS,Number=1,Type=String,Description="Outlier sequences much longer than the alleles">"#
+        r#"##INFO=<ID=OUTLIERS,Number=1,Type=String,Description="Sequences of the reads behind EXPANSION_OUTLIER, more than 2x longer than the longer called allele">"#
     );
     println!(
         r#"##INFO=<ID=NCLUSTERS,Number=1,Type=Integer,Description="Number of read clusters found by the DBSCAN phasing strategy (>2 indicates a complex multi-population locus)">"#
@@ -812,7 +812,7 @@ pub fn write_vcf_header(args: &Cli) {
         r#"##INFO=<ID=CLUSTERFAILURE,Number=0,Type=Flag,Description="If unphased input failed to form any haplotype cluster (reported as homozygous)">"#
     );
     println!(
-        r#"##INFO=<ID=EXPANSION_OUTLIER,Number=0,Type=Flag,Description="At least 2 reads are more than 2x longer than the longer called allele, suggesting a larger expansion missed by both alleles (only for reads split by clustering: --unphased or UNPHASED_FALLBACK)">"#
+        r#"##INFO=<ID=EXPANSION_OUTLIER,Number=0,Type=Flag,Description="At least 2 reads are more than 2x longer than the longer called allele, suggesting a larger expansion missed by both alleles. In a phased run the reads of both haplotypes and the untagged reads are counted">"#
     );
     println!(
         r#"##INFO=<ID=IMPRECISE_LENGTH,Number=0,Type=Flag,Description="A called allele has a wide read-length spread (coefficient of variation > 0.2); the reported consensus length may not be representative">"#
@@ -828,6 +828,9 @@ pub fn write_vcf_header(args: &Cli) {
     );
     println!(
         r#"##INFO=<ID=UNSPANNED_LEN,Number=2,Type=Integer,Description="With UNSPANNED_EXPANSION: median and maximum length of the clips it counts, in bases, comparable to FRB. A clip is a lower bound on the length of the allele its read did not span: the median is a conservative size, the maximum the tightest bound, which a single stray clip can inflate">"#
+    );
+    println!(
+        r#"##INFO=<ID=UNTAGGED_FALLBACK,Number=0,Type=Flag,Description="Phased input, but far more reads than the sample average carry no HP tag here and they point to an allele longer than both phased ones, as when an expansion's reads are clipped too short to be phased: all reads were split by clustering as with --unphased, so the genotype is unphased">"#
     );
     println!(
         r#"##INFO=<ID=UNPHASED_FALLBACK,Number=0,Type=Flag,Description="Phased input, but the HP tags at this locus could not give both haplotypes --support reads (counting only the phase set most tagged reads carry): all reads, tagged and untagged, were split by clustering as with --unphased, so the genotype is unphased">"#
@@ -895,6 +898,7 @@ fn test_cli() -> Cli {
         somatic: false,
         unphased: Some(crate::PhasingStrategy::Ward),
         find_outliers: false,
+        untagged_baseline: crate::untagged::DEFAULT_BASELINE,
         min_haplotype_fraction: 0.1,
         threads: 1,
         sample: None,
@@ -946,6 +950,7 @@ fn test_write_vcf_header_from_name() {
         somatic: false,
         unphased: Some(crate::PhasingStrategy::Ward),
         find_outliers: false,
+        untagged_baseline: crate::untagged::DEFAULT_BASELINE,
         min_haplotype_fraction: 0.1,
         threads: 1,
         sample: Some("test_sample".to_string()),

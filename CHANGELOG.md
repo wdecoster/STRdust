@@ -2,6 +2,47 @@
 
 All notable changes to STRdust are documented here.
 
+## [1.7.0]
+
+### Added
+
+- **`--haploid infer`** decides which sex chromosomes are haploid from the read depth of chrX
+  and chrY relative to the autosomes, over about 100 windows fetched through the index (seconds
+  per sample, BAM or CRAM). chrX is haploid below 0.75x the autosomal depth and chrY is called
+  present when at least 20% of its windows are covered, so X0 and XXY samples get the right
+  list too; the windows stay off the chrX ends, where the pseudoautosomal regions are. The
+  depths and the decision are logged. On 433 ONT genomes with recorded sex, 428 calls agreed
+  with the record. chrX fell at 0.42-0.66x (one copy, 252 samples) or 0.79-1.46x (two copies,
+  181), and chrY was covered in at least 67% of its windows or at most 7%. Four of the five
+  disagreements had a clear signal against the record (XY, XX twice, X0), and one sat between
+  the two groups (0.66x, which the ambiguity warning flags). About 11 seconds per sample.
+
+- **`UNTAGGED_FALLBACK`: a phased call gives way to clustering when an expansion's reads lost
+  their HP tags.** The reads of a long expansion end clipped at the repeat or split into
+  supplementary alignments, and what still aligns is often too short to be phased. At a
+  C9orf72 carrier, both haplotypes had normal-length tagged reads, so the call was 78/84 bp
+  with the expansion only in `UNSPANNED_EXPANSION`, while `--unphased` called 84/7713 bp.
+  Now, when the untagged share of a locus is at least twice the sample's (and 15 points above
+  it) and at least `--support` untagged reads point past both alleles (clipped past them, or
+  extracted at more than twice the longer one), all reads are split by clustering as with
+  `--unphased`. The sample's untagged share is measured before genotyping, over 88 windows
+  of 10 kb on the autosomes; where it cannot be (fewer than 500 reads, e.g. targeted data)
+  20% is assumed. Untouched on a phased test sample with 42% untagged reads (2,251 loci).
+
+### Changed
+
+- **`EXPANSION_OUTLIER` now also applies to phased runs and haploid chromosomes, and the reads
+  behind it are always reported in `OUTLIERS`.** In a phased run the reads of both
+  haplotypes count, and so do untagged reads, which a phased call does not otherwise use and
+  which can carry a long allele that lost its HP tags. Only the untagged reads whose CIGAR
+  makes them look long are extracted: 1 read over 2,251 loci of a phased test sample, so the
+  cost is negligible. Genotypes are unchanged (identical output on that sample in both modes).
+- `OUTLIERS` now holds exactly the reads that raised `EXPANSION_OUTLIER` and is written only
+  with that flag. Before, it needed `--find-outliers` and `--unphased`, listed even a single
+  read twice the median length, and with `--unphased dbscan` held the leftover clusters and
+  noise reads instead (`NCLUSTERS` still reports those clusters).
+- `--find-outliers` is deprecated: it is hidden, has no effect and prints a warning.
+
 ## [1.6.0]
 
 ### Changed

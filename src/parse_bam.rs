@@ -460,6 +460,11 @@ pub struct Reads {
     /// Reads routed to phase 0/1/2 before `--mode fast` drops the ones that do not span the
     /// locus: whether the HP tags could support a call per haplotype at all.
     pub tagged: [usize; 3],
+    /// In a phased run, copies of the untagged (phase 0) reads whose allele, estimated from
+    /// the CIGAR, could be more than twice the longer allele of the tagged reads. Only these
+    /// are extracted for EXPANSION_OUTLIER, so the untagged reads, which a phased call does
+    /// not otherwise use, cost next to nothing at the many loci where none is long.
+    pub untagged_long: Vec<Vec<u8>>,
 }
 
 impl Reads {
@@ -578,6 +583,7 @@ pub fn process_collected_reads(
         sliced: false,
         clipped: Default::default(),
         tagged: Default::default(),
+        untagged_long: Vec::new(),
     };
 
     // Extract sequences from collected records
@@ -651,6 +657,7 @@ pub fn get_overlapping_reads(
         sliced: false,
         clipped: Default::default(),
         tagged: Default::default(),
+        untagged_long: Vec::new(),
     };
 
     // extract sequences spanning the repeat locus
