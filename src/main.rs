@@ -386,6 +386,13 @@ fn is_file(pathname: &str) -> Result<String, String> {
     }
 }
 
+// jemalloc as the global allocator (see the jemalloc feature in Cargo.toml). Memory allocated
+// by C libraries must still be freed by them, and vice versa: with two allocators in play, a
+// buffer handed across (as rust-htslib's faidx once did) crashes.
+#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn main() {
     env_logger::init();
     let matches = Cli::command().get_matches();

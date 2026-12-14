@@ -13,7 +13,7 @@ env_logger = "0.11.8"
 flate2 = "1.1.2"
 log = "0.4.27"
 rayon = "1.5.3"
-rust-htslib = { git = "https://github.com/wdecoster/rust-htslib", features = ["s3", "curl"] }
+rust-htslib = { git = "https://github.com/wdecoster/rust-htslib", rev = "604104139418c6f8d9710d84ce28ecdfa6cd2607", features = ["s3", "curl"] }
 bio = "4.0.0"
 poasta = { version = "1.1", default-features = false }
 minimap2 = { version = "0.1.20", features = ["htslib"] }
@@ -25,6 +25,16 @@ hts-sys = "2.1.1"
 reqwest = { version = "0.13.2", features = ["blocking", "json"] }
 indicatif = { version = "0.18.0", features = ["rayon"] }
 libc = "0.2"
+
+# jemalloc instead of the system allocator: musl's malloc serialises threads on a single lock,
+# which made a 16-thread run 4x slower (and slower than 4 threads). Build with
+# --no-default-features to fall back to the system allocator.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { version = "0.6", optional = true }
+
+[features]
+default = ["jemalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
 
 
 [dev-dependencies]

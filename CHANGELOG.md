@@ -31,6 +31,14 @@ All notable changes to STRdust are documented here.
 
 ### Changed
 
+- **jemalloc is now the memory allocator, which makes multithreaded runs several times
+  faster.** The static Linux binary used musl's allocator, which lets one thread allocate at a
+  time: with `-t 16`, a run over the 429,000 TRExplorer loci of chr1 on a 30x ONT CRAM took
+  610 s (slower than the 437 s with `-t 4`), and more time went to the kernel than to STRdust
+  itself. With jemalloc it took 143 s, with byte-identical output and the same peak memory.
+  Building with `--no-default-features` falls back to the system allocator. This needed a fix
+  in rust-htslib: `faidx::fetch_seq` handed htslib's buffer to Rust's allocator to free, which
+  only works while both use the same malloc (and crashed with jemalloc).
 - **`EXPANSION_OUTLIER` now also applies to phased runs and haploid chromosomes, and the reads
   behind it are always reported in `OUTLIERS`.** In a phased run the reads of both
   haplotypes count, and so do untagged reads, which a phased call does not otherwise use and
