@@ -30,16 +30,14 @@ pub struct SplitSequences {
     pub hap1: Vec<String>,
     pub hap2: Option<Vec<String>>,
     pub flag: Option<String>,
-    pub outliers: Option<Vec<String>>,
     /// Number of clusters found, only set by the DBSCAN strategy (None for Ward).
     /// Surfaced in the VCF as NCLUSTERS so complex multi-population loci can be flagged.
     pub n_clusters: Option<usize>,
 }
 
 pub fn split(
-    insertions: &Vec<String>,
+    insertions: &[String],
     repeat: &crate::repeats::RepeatInterval,
-    check_outliers: bool,
     min_haplotype_fraction: f32,
     support: usize,
 ) -> SplitSequences {
@@ -234,15 +232,9 @@ pub fn split(
                 "{repeat}: No haplotype clusters found! Treating this as homozygous, but here could be dragons"
             );
             SplitSequences {
-                hap1: insertions.clone(),
+                hap1: insertions.to_vec(),
                 hap2: None,
                 flag: Some("CLUSTERFAILURE".to_string()),
-                // looking for outlier lengths that could be a poorly covered allele
-                outliers: if check_outliers {
-                    find_outliers(insertions, None)
-                } else {
-                    None
-                },
                 n_clusters: None,
             }
         }
@@ -253,17 +245,7 @@ pub fn split(
             // and the end result is often that we lose too many reads as false-positive roots
             // I assume the poa consensus will deal with noise insertions
             debug!("{repeat}: Only one haplotype cluster found");
-            SplitSequences {
-                hap1: insertions.clone(),
-                hap2: None,
-                flag: None,
-                outliers: if check_outliers {
-                    find_outliers(insertions, None)
-                } else {
-                    None
-                },
-                n_clusters: None,
-            }
+            SplitSequences { hap1: insertions.to_vec(), hap2: None, flag: None, n_clusters: None }
         }
         2 => {
             debug!("{repeat}: Found two haplotype clusters");
@@ -273,24 +255,7 @@ pub fn split(
             let hap2_refs =
                 find_cluster_members(&haplotype_clusters[1], &cluster_to_subclusters, insertions);
             let hap2: Vec<String> = hap2_refs.iter().map(|s| (*s).clone()).collect();
-            let larger_median = if check_outliers {
-                let hap1_median = find_median(&hap1);
-                let hap2_median = find_median(&hap2);
-                Some(max(hap1_median, hap2_median))
-            } else {
-                None
-            };
-            SplitSequences {
-                hap1,
-                hap2: Some(hap2),
-                flag: None,
-                outliers: if check_outliers {
-                    find_outliers(insertions, larger_median)
-                } else {
-                    None
-                },
-                n_clusters: None,
-            }
+            SplitSequences { hap1, hap2: Some(hap2), flag: None, n_clusters: None }
         }
         _ => {
             error!("{repeat}: Found more than two haplotype clusters. This shouldn't happen.");
@@ -302,12 +267,11 @@ pub fn split(
 /// Alternative phasing strategy to [`split`] (Ward over length-weighted
 /// Levenshtein). Builds k-mer composition feature vectors (length-invariant)
 /// and clusters them with DBSCAN. Noise points and any clusters beyond the two
-/// largest become outliers. Returns `n_clusters` so complex multi-population
+/// largest are left out of both alleles. Returns `n_clusters` so complex multi-population
 /// loci can be flagged in the VCF.
 pub fn split_dbscan(
     insertions: &[String],
     repeat: &crate::repeats::RepeatInterval,
-    check_outliers: bool,
     support: usize,
     eps: f64,
     length_weight: f64,
@@ -360,10 +324,6 @@ pub fn split_dbscan(
             .then_with(|| a.0.cmp(&b.0))
     });
 
-    let outliers_opt = |extra: Vec<String>| -> Option<Vec<String>> {
-        check_outliers.then_some(extra).filter(|e| !e.is_empty())
-    };
-
     match sized.len() {
         0 => {
             debug!("{repeat}: DBSCAN found no clusters; treating as homozygous (CLUSTERFAILURE)");
@@ -371,36 +331,20 @@ pub fn split_dbscan(
                 hap1: insertions.to_vec(),
                 hap2: None,
                 flag: Some("CLUSTERFAILURE".to_string()),
-                outliers: None,
                 n_clusters,
             }
         }
         1 => {
             let hap1 = sized.into_iter().next().unwrap().1;
-            SplitSequences {
-                hap1,
-                hap2: None,
-                flag: None,
-                outliers: outliers_opt(noise),
-                n_clusters,
-            }
+            SplitSequences { hap1, hap2: None, flag: None, n_clusters }
         }
         _ => {
             let mut it = sized.into_iter();
             let hap1 = it.next().unwrap().1;
             let hap2 = it.next().unwrap().1;
-            // any clusters beyond the two largest join the noise as outliers
-            let mut extra = noise;
-            for (_, c) in it {
-                extra.extend(c);
-            }
-            SplitSequences {
-                hap1,
-                hap2: Some(hap2),
-                flag: None,
-                outliers: outliers_opt(extra),
-                n_clusters,
-            }
+            // reads in further clusters and noise are left out of both alleles; whether they
+            // point at a missed expansion is judged by the caller (EXPANSION_OUTLIER)
+            SplitSequences { hap1, hap2: Some(hap2), flag: None, n_clusters }
         }
     }
 }
@@ -480,6 +424,7 @@ fn find_cluster_members<'a>(
     result
 }
 
+#[cfg(test)]
 fn find_median(seqs: &Vec<String>) -> usize {
     let mut lengths = vec![];
     for seq in seqs {
@@ -492,31 +437,6 @@ fn find_median(seqs: &Vec<String>) -> usize {
         (lengths[lengths.len() / 2] + lengths[lengths.len() / 2 - 1]) / 2
     } else {
         lengths[lengths.len() / 2]
-    }
-}
-
-fn find_outliers(seqs: &Vec<String>, larger_median: Option<usize>) -> Option<Vec<String>> {
-    // this generates optional output only to be ran with --find-outliers
-    // find outlier insertions that are much longer than the rest as these could be a poorly covered allele
-    // this is based on the length of the insertion and an insertion is considered an outlier if it is more than twice the median length
-    // in the case of a heterozygous allele the median is already calculated
-    // and we will use the median of the larger allele to identify outliers
-    let median_length = match larger_median {
-        Some(median) => median,
-        None => find_median(seqs),
-    };
-
-    let mut outliers = vec![];
-    for seq in seqs.iter() {
-        if seq.len() > median_length * 2 {
-            outliers.push(seq.clone());
-        }
-    }
-    debug!("Found {} outliers.", outliers.len());
-    if outliers.is_empty() {
-        None
-    } else {
-        Some(outliers)
     }
 }
 
@@ -576,7 +496,7 @@ mod tests {
             id: None,
         };
         // default CLI params (eps=0.4, length_weight=0.3), min_samples = support = 2
-        let s = split_dbscan(&insertions, &repeat, true, 2, 0.4, 0.3);
+        let s = split_dbscan(&insertions, &repeat, 2, 0.4, 0.3);
         let hap2 = s.hap2.expect("expected a heterozygous call");
         // exactly the reference + expansion alleles -> two clusters
         assert_eq!(s.n_clusters, Some(2));
@@ -610,7 +530,6 @@ mod tests {
                 created: None,
                 id: None,
             },
-            true,
             0.1,
             2,
         );
@@ -620,13 +539,11 @@ mod tests {
             .expect("expected a heterozygous call with two haplotypes");
         // One of the two haplotypes should capture the expansion (median length >> reference)
         let expansion_captured = find_median(&splitseqs.hap1) > 100 || find_median(&hap2) > 100;
-        let n_outliers = splitseqs.outliers.as_ref().map_or(0, |o| o.len());
         assert!(
             expansion_captured,
-            "expansion not captured as a haplotype; hap1 median {}, hap2 median {}, {} outliers",
+            "expansion not captured as a haplotype; hap1 median {}, hap2 median {}",
             find_median(&splitseqs.hap1),
-            find_median(&hap2),
-            n_outliers
+            find_median(&hap2)
         );
     }
 
@@ -655,7 +572,6 @@ mod tests {
                 created: None,
                 id: None,
             },
-            false,
             0.1,
             3,
         );
@@ -701,7 +617,6 @@ mod tests {
                 created: None,
                 id: None,
             },
-            false,
             0.1,
             3,
         );
@@ -744,7 +659,6 @@ mod tests {
                 created: None,
                 id: None,
             },
-            false,
             0.1,
             3,
         );
@@ -790,7 +704,6 @@ mod tests {
                 created: None,
                 id: None,
             },
-            false,
             0.1,
             3,
         );
@@ -834,7 +747,6 @@ mod tests {
                 created: None,
                 id: None,
             },
-            false,
             0.1,
             3,
         );
@@ -909,7 +821,6 @@ mod tests {
                 created: None,
                 id: None,
             },
-            false,
             0.1,
             3,
         );

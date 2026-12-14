@@ -274,6 +274,7 @@ fn collect_reads(
         sliced,
         clipped: Default::default(),
         tagged: Default::default(),
+        untagged_long: Vec::new(),
     };
     let records = || {
         info.record_indices
@@ -307,6 +308,11 @@ fn collect_reads(
         .filter_map(|r| parse_bam::molecule_id(r, &repeat.chrom))
         .collect();
 
+    // phased runs only: CIGAR estimates of the allele length per haplotype, and of the untagged
+    // reads with their index in phase0, to pick the untagged reads worth extracting
+    let mut tagged_estimates: [Vec<usize>; 3] = Default::default();
+    let mut untagged_estimates: Vec<(usize, usize)> = vec![];
+
     for record in records() {
         if record.is_secondary()
             || record.is_supplementary()
@@ -327,6 +333,22 @@ fn collect_reads(
         {
             reads.clipped[phase].push(clip);
         }
+        if !pooled {
+            let estimate = if sliced {
+                None // taken from the sliced sequence itself below
+            } else {
+                parse_bam::repeat_sequence_from_alignment(
+                    record,
+                    repeat.start,
+                    repeat.end,
+                    args.fast_flank,
+                )
+                .map(|s| s.len())
+            };
+            if let Some(len) = estimate {
+                record_estimate(&mut tagged_estimates, &mut untagged_estimates, &reads, phase, len);
+            }
+        }
         let seq = if sliced {
             match parse_bam::repeat_sequence_from_alignment(
                 record,
@@ -342,13 +364,67 @@ fn collect_reads(
         } else {
             record.seq().as_bytes()
         };
+        if !pooled && sliced {
+            record_estimate(
+                &mut tagged_estimates,
+                &mut untagged_estimates,
+                &reads,
+                phase,
+                seq.len(),
+            );
+        }
         match phase {
             1 => reads.phase1.push(seq),
             2 => reads.phase2.push(seq),
             _ => reads.phase0.push(seq),
         }
     }
+    if !pooled {
+        reads.untagged_long =
+            long_untagged(&mut tagged_estimates, &untagged_estimates, &reads.phase0);
+    }
     reads
+}
+
+/// An untagged read is extracted for EXPANSION_OUTLIER when its CIGAR estimate exceeds this
+/// many times the longer haplotype's median estimate. Looser than the 2x of the flag itself,
+/// because a CIGAR is a rougher measure than the extracted allele the flag is decided on.
+const UNTAGGED_SCREEN_RATIO: f64 = 1.5;
+
+/// Note a read's CIGAR estimate of its allele length: per haplotype for a tagged read, with
+/// the index it is about to get in phase0 for an untagged one.
+fn record_estimate(
+    tagged: &mut [Vec<usize>; 3],
+    untagged: &mut Vec<(usize, usize)>,
+    reads: &parse_bam::Reads,
+    phase: usize,
+    len: usize,
+) {
+    if phase == 0 {
+        untagged.push((reads.phase0.len(), len));
+    } else {
+        tagged[phase].push(len);
+    }
+}
+
+/// Copies of the untagged reads that could be more than twice as long as the longer allele,
+/// judged on CIGAR estimates (see [`parse_bam::Reads::untagged_long`]). Without any spanning
+/// tagged read to compare with, every untagged read that spans the locus qualifies.
+fn long_untagged(
+    tagged: &mut [Vec<usize>; 3],
+    untagged: &[(usize, usize)],
+    phase0: &[Vec<u8>],
+) -> Vec<Vec<u8>> {
+    let median = |v: &mut Vec<usize>| {
+        v.sort_unstable();
+        v.get(v.len() / 2).copied().unwrap_or(0)
+    };
+    let longer = median(&mut tagged[1]).max(median(&mut tagged[2])) as f64;
+    untagged
+        .iter()
+        .filter(|&&(_, len)| len as f64 > UNTAGGED_SCREEN_RATIO * longer)
+        .map(|&(idx, _)| phase0[idx].clone())
+        .collect()
 }
 
 /// Debug diagnostics on where the reads at a locus come from, one `key=value` line per
@@ -624,4 +700,19 @@ fn get_targets(args: &Cli) -> RepeatIntervalIterator {
     } else {
         repeats
     }
+}
+
+#[test]
+fn untagged_reads_are_extracted_only_when_they_look_long() {
+    // haplotype medians 20 and 40 bp: the screen passes untagged reads above 60 bp
+    let mut tagged: [Vec<usize>; 3] = [vec![], vec![18, 20, 22], vec![40, 40, 41]];
+    let phase0 = vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
+    let untagged = [(0, 40), (1, 61), (2, 400)];
+    assert_eq!(
+        long_untagged(&mut tagged, &untagged, &phase0),
+        vec![b"b".to_vec(), b"c".to_vec()]
+    );
+    // no spanning tagged read to compare with: every spanning untagged read qualifies
+    let mut none: [Vec<usize>; 3] = Default::default();
+    assert_eq!(long_untagged(&mut none, &untagged, &phase0).len(), 3);
 }

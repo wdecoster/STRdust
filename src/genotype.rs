@@ -24,26 +24,88 @@ const EXPANSION_OUTLIER_RATIO: f64 = 2.0;
 /// sensitivity, so over-flagging for review is acceptable.
 const DISCORDANT_LENGTH_RATIO: f64 = 2.0;
 
-/// Decide whether the EXPANSION_OUTLIER flag applies: at least
-/// [`EXPANSION_OUTLIER_MIN_READS`] insertions exceed [`EXPANSION_OUTLIER_RATIO`]
-/// times the longer called allele (the longest consensus length).
+/// The reads behind the EXPANSION_OUTLIER flag: the insertions more than
+/// [`EXPANSION_OUTLIER_RATIO`] times the longer called allele (the longest consensus),
+/// if there are at least [`EXPANSION_OUTLIER_MIN_READS`] of them, and none otherwise.
 ///
-/// Only meaningful for `--unphased` data, where all spanning reads are pooled
-/// before clustering; it is therefore only ever called from the unphased path.
-fn expansion_outlier_flagged(
-    insertions: &[String],
+/// The insertions are every read at the locus that reports an allele: all of them when the
+/// reads are clustered or haploid, and in a phased run both haplotypes plus the untagged
+/// reads that could be long enough (see `parse_bam::Reads::untagged_long`).
+fn expansion_outliers<'a>(
+    insertions: impl IntoIterator<Item = &'a String>,
     consenses: &[crate::consensus::Consensus],
-) -> bool {
+) -> Vec<String> {
     let longer_allele = longer_allele_len(consenses);
     if longer_allele == 0 {
-        return false;
+        return vec![];
     }
     let threshold = EXPANSION_OUTLIER_RATIO * longer_allele as f64;
-    let n_big = insertions
+    let big: Vec<String> = insertions
+        .into_iter()
+        .filter(|s| s.len() as f64 > threshold)
+        .cloned()
+        .collect();
+    if big.len() >= EXPANSION_OUTLIER_MIN_READS {
+        big
+    } else {
+        vec![]
+    }
+}
+
+/// Raise EXPANSION_OUTLIER when [`expansion_outliers`] finds reads, and return those reads
+/// for the OUTLIERS INFO field.
+fn report_expansion_outliers<'a>(
+    insertions: impl IntoIterator<Item = &'a String>,
+    consenses: &[crate::consensus::Consensus],
+    flags: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    let reads = expansion_outliers(insertions, consenses);
+    if reads.is_empty() {
+        return None;
+    }
+    flags.push("EXPANSION_OUTLIER".to_string());
+    Some(reads)
+}
+
+/// The untagged share of a locus's reads counts as excessive at this many times the sample's
+/// baseline (see [`crate::untagged`]) ...
+const UNTAGGED_EXCESS_RATIO: f64 = 2.0;
+/// ... and at least this much above it, so a well-phased sample (baseline 5%) does not trigger
+/// on a few untagged reads at a low-coverage locus.
+const UNTAGGED_EXCESS_MIN: f64 = 0.15;
+
+/// Whether a phased call should give way to clustering all reads: the locus has far more
+/// untagged reads than the sample does on average ([`untagged_excess`]), and at least
+/// `support` of them point to an allele longer than both called ones, by a clip past them or
+/// by an extracted allele more than [`EXPANSION_OUTLIER_RATIO`] times the longer one.
+fn untagged_conflict(
+    tagged: [usize; 3],
+    baseline: f64,
+    support: usize,
+    untagged_clips: &[u32],
+    untagged_insertions: &[String],
+    consenses: &[crate::consensus::Consensus],
+) -> bool {
+    if !untagged_excess(tagged, baseline, support) {
+        return false;
+    }
+    let threshold = EXPANSION_OUTLIER_RATIO * longer_allele_len(consenses) as f64;
+    let long = untagged_insertions
         .iter()
         .filter(|s| s.len() as f64 > threshold)
         .count();
-    n_big >= EXPANSION_OUTLIER_MIN_READS
+    untagged_clips.len() + long >= support
+}
+
+/// Whether the untagged reads (`tagged[0]`, which includes reads tagged in another phase set)
+/// are both at least `support` and a much larger share of the locus than `baseline`.
+fn untagged_excess(tagged: [usize; 3], baseline: f64, support: usize) -> bool {
+    let total: usize = tagged.iter().sum();
+    if tagged[0] < support || total == 0 {
+        return false;
+    }
+    let share = tagged[0] as f64 / total as f64;
+    share >= UNTAGGED_EXCESS_RATIO * baseline && share >= baseline + UNTAGGED_EXCESS_MIN
 }
 
 /// Length of the longest called allele's consensus, in bases (0 if none called).
@@ -69,7 +131,6 @@ fn dbscan_qc_comparison(
     let dbscan = crate::phase_insertions::split_dbscan(
         insertions,
         repeat,
-        false,
         args.support,
         args.dbscan_eps,
         args.dbscan_length_weight,
@@ -137,7 +198,7 @@ enum ReadCheckResult {
     /// All checked reads are reference-like - return 0|0 without alignment
     QuickReference,
     /// Reads need full alignment
-    NeedsAlignment(parse_bam::Reads),
+    NeedsAlignment(Box<parse_bam::Reads>),
 }
 
 /// Check if locus appears to be homozygous reference by examining CIGAR of first N reads
@@ -173,7 +234,7 @@ fn check_quick_reference_and_collect_reads(
             max_number_reads,
             min_mapq,
         ) {
-            Some(reads) => ReadCheckResult::NeedsAlignment(reads),
+            Some(reads) => ReadCheckResult::NeedsAlignment(Box::new(reads)),
             None => ReadCheckResult::NoCoverage,
         };
     }
@@ -259,7 +320,7 @@ fn check_quick_reference_and_collect_reads(
 
     // Not homozygous reference - process collected reads for genotyping
     match parse_bam::process_collected_reads(all_reads, repeat, unphased, max_number_reads) {
-        Some(reads) => ReadCheckResult::NeedsAlignment(reads),
+        Some(reads) => ReadCheckResult::NeedsAlignment(Box::new(reads)),
         None => ReadCheckResult::NoCoverage,
     }
 }
@@ -481,11 +542,8 @@ pub fn genotype_with_extracted_reads(
     // Set up vectors to collect the results
     let mut consenses: Vec<crate::consensus::Consensus> = vec![];
     let mut all_insertions = if args.somatic { Some(vec![]) } else { None };
-    let mut outliers = if args.find_outliers {
-        Some(vec![])
-    } else {
-        None
-    };
+    // reads behind EXPANSION_OUTLIER, reported in the OUTLIERS INFO field
+    let mut outliers: Option<Vec<String>> = None;
     // number of clusters found by the DBSCAN phasing strategy (None for Ward / phased input)
     let mut n_clusters: Option<usize> = None;
     // DBSCAN allele lengths for the DBSCAN_RB INFO field, only set in `--phasing both` QC mode
@@ -517,6 +575,7 @@ pub fn genotype_with_extracted_reads(
         );
         unspanned = unspanned_clips(&clipped_all, &[&consensus]);
         consenses.push(consensus);
+        outliers = report_expansion_outliers(&insertions, &consenses, &mut flags);
         if let Some(ref mut all_ins) = all_insertions {
             all_ins.push(insertions.join(":"));
         }
@@ -574,19 +633,74 @@ pub fn genotype_with_extracted_reads(
                     });
                 }
                 snap_homozygous(&mut consenses, [&insertions1, &insertions2], repeat, args);
-                // each haplotype's clips against its own allele (all of them for an unresolved
-                // one), untagged clips against the longer allele
-                unspanned = [
-                    unspanned_clips(&reads.clipped[1], &[&consenses[0]]),
-                    unspanned_clips(&reads.clipped[2], &[&consenses[1]]),
-                    unspanned_clips(&reads.clipped[0], &[&consenses[0], &consenses[1]]),
-                ]
-                .concat();
-                if let Some(ref mut all_ins) = all_insertions {
-                    all_ins.push(insertions1.join(":"));
-                    all_ins.push(insertions2.join(":"));
+                // untagged reads count towards EXPANSION_OUTLIER too: a long allele can lose
+                // its HP tags. Only the few that looked long from their CIGAR are extracted.
+                let untagged = if reads.untagged_long.is_empty() {
+                    vec![]
+                } else {
+                    debug!(
+                        "{repeat}: extracting {} of {} untagged reads for EXPANSION_OUTLIER",
+                        reads.untagged_long.len(),
+                        reads.phase0.len()
+                    );
+                    get_insertions(&reads.untagged_long, aligner.as_ref(), args, flanking, repeat)
+                };
+                // untagged clips against the longer allele
+                let untagged_clips =
+                    unspanned_clips(&reads.clipped[0], &[&consenses[0], &consenses[1]]);
+                if !half_call
+                    && untagged_conflict(
+                        reads.tagged,
+                        args.untagged_baseline,
+                        args.support,
+                        &untagged_clips,
+                        &untagged,
+                        &consenses,
+                    )
+                {
+                    // Far more reads than usual lost their HP tags here, and they point to an
+                    // allele longer than both called ones: the hallmark of an expansion whose
+                    // reads were clipped too short to be phased. The tags cannot be trusted to
+                    // separate the alleles, so all reads are pooled and split by clustering.
+                    consenses.clear();
+                    let insertions0 =
+                        get_insertions(&reads.phase0, aligner.as_ref(), args, flanking, repeat);
+                    debug!(
+                        "{repeat}: Phased: {} of {} reads untagged with clips past the alleles, \
+                         pooling",
+                        reads.tagged[0],
+                        reads.tagged.iter().sum::<usize>()
+                    );
+                    let mut insertions = [insertions1, insertions2, insertions0].concat();
+                    if args.max_number_reads != -1 {
+                        parse_bam::downsample_reads_inplace(
+                            &mut insertions,
+                            args.max_number_reads as usize,
+                        );
+                    }
+                    flags.push("UNTAGGED_FALLBACK".to_string());
+                    ps = None;
+                    Some((insertions, reads.clipped.concat()))
+                } else {
+                    outliers = report_expansion_outliers(
+                        insertions1.iter().chain(&insertions2).chain(&untagged),
+                        &consenses,
+                        &mut flags,
+                    );
+                    // each haplotype's clips against its own allele (all of them for an
+                    // unresolved one)
+                    unspanned = [
+                        unspanned_clips(&reads.clipped[1], &[&consenses[0]]),
+                        unspanned_clips(&reads.clipped[2], &[&consenses[1]]),
+                        untagged_clips,
+                    ]
+                    .concat();
+                    if let Some(ref mut all_ins) = all_insertions {
+                        all_ins.push(insertions1.join(":"));
+                        all_ins.push(insertions2.join(":"));
+                    }
+                    None
                 }
-                None
             } else if reads.tagged[1] >= args.support && reads.tagged[2] >= args.support {
                 // Both haplotypes have enough tagged reads, but too few of one span the repeat,
                 // typically an allele too long for its reads (with too few clipped reads for a
@@ -652,14 +766,12 @@ pub fn genotype_with_extracted_reads(
                 crate::PhasingStrategy::Ward => crate::phase_insertions::split(
                     &insertions,
                     repeat,
-                    args.find_outliers,
                     args.min_haplotype_fraction,
                     args.support,
                 ),
                 crate::PhasingStrategy::Dbscan => crate::phase_insertions::split_dbscan(
                     &insertions,
                     repeat,
-                    args.find_outliers,
                     args.support,
                     args.dbscan_eps,
                     args.dbscan_length_weight,
@@ -668,7 +780,6 @@ pub fn genotype_with_extracted_reads(
                 crate::PhasingStrategy::Both => crate::phase_insertions::split(
                     &insertions,
                     repeat,
-                    args.find_outliers,
                     args.min_haplotype_fraction,
                     args.support,
                 ),
@@ -736,10 +847,7 @@ pub fn genotype_with_extracted_reads(
                 }
             }
             n_clusters = phased.n_clusters;
-            outliers = phased.outliers;
-            if expansion_outlier_flagged(&insertions, &consenses) {
-                flags.push("EXPANSION_OUTLIER".to_string());
-            }
+            outliers = report_expansion_outliers(&insertions, &consenses, &mut flags);
             if matches!(args.phasing_strategy(), crate::PhasingStrategy::Both) {
                 let (discordant, dbscan_rb_str) =
                     dbscan_qc_comparison(&insertions, repeat, args, &consenses);
@@ -849,7 +957,7 @@ fn genotype_repeat(
 
     // Extract reads from the enum
     let reads = match read_check {
-        ReadCheckResult::NeedsAlignment(reads) => reads,
+        ReadCheckResult::NeedsAlignment(reads) => *reads,
         _ => unreachable!("Already handled NoCoverage and QuickReference"),
     };
 
@@ -868,12 +976,8 @@ fn genotype_repeat(
     let mut consenses: Vec<crate::consensus::Consensus> = vec![];
     // only used with --somatic: collecting all individual insertions
     let mut all_insertions = if args.somatic { Some(vec![]) } else { None };
-    // only used with --find_outliers: collecting all outlier insertions that could not be phased
-    let mut outliers = if args.find_outliers {
-        Some(vec![])
-    } else {
-        None
-    };
+    // reads behind EXPANSION_OUTLIER, reported in the OUTLIERS INFO field
+    let mut outliers: Option<Vec<String>> = None;
     // number of clusters found by the DBSCAN phasing strategy (None for Ward / phased input)
     let mut n_clusters: Option<usize> = None;
     // DBSCAN allele lengths for the DBSCAN_RB INFO field, only set in `--phasing both` QC mode
@@ -910,6 +1014,7 @@ fn genotype_repeat(
             poa_scoring(args),
         );
         consenses.push(consensus);
+        outliers = report_expansion_outliers(&insertions, &consenses, &mut flags);
         if let Some(ref mut all_ins) = all_insertions {
             // store all inserted sequences for identifying somatic variation
             all_ins.push(insertions.join(":"));
@@ -951,14 +1056,12 @@ fn genotype_repeat(
             crate::PhasingStrategy::Ward => crate::phase_insertions::split(
                 &insertions,
                 repeat,
-                args.find_outliers,
                 args.min_haplotype_fraction,
                 args.support,
             ),
             crate::PhasingStrategy::Dbscan => crate::phase_insertions::split_dbscan(
                 &insertions,
                 repeat,
-                args.find_outliers,
                 args.support,
                 args.dbscan_eps,
                 args.dbscan_length_weight,
@@ -967,7 +1070,6 @@ fn genotype_repeat(
             crate::PhasingStrategy::Both => crate::phase_insertions::split(
                 &insertions,
                 repeat,
-                args.find_outliers,
                 args.min_haplotype_fraction,
                 args.support,
             ),
@@ -1010,8 +1112,6 @@ fn genotype_repeat(
                 if let Some(ref mut all_ins) = all_insertions {
                     all_ins.push(phased.hap1.join(":"));
                 }
-                // if looking for outliers, and outliers were found, store them
-
                 // escalate the flag to the VCF
                 if let Some(splitflag) = phased.flag {
                     flags.push(splitflag);
@@ -1019,14 +1119,7 @@ fn genotype_repeat(
             }
         }
         n_clusters = phased.n_clusters;
-        if let Some(ref mut outliers_vec) = outliers
-            && let Some(outliers_found) = phased.outliers
-        {
-            outliers_vec.push(outliers_found.join(","));
-        }
-        if expansion_outlier_flagged(&insertions, &consenses) {
-            flags.push("EXPANSION_OUTLIER".to_string());
-        }
+        outliers = report_expansion_outliers(&insertions, &consenses, &mut flags);
         if matches!(args.phasing_strategy(), crate::PhasingStrategy::Both) {
             let (discordant, dbscan_rb_str) =
                 dbscan_qc_comparison(&insertions, repeat, args, &consenses);
@@ -1231,7 +1324,7 @@ mod tests {
             "A".repeat(5483),
             "A".repeat(3000),
         ];
-        assert!(expansion_outlier_flagged(&insertions, &consenses));
+        assert_eq!(expansion_outliers(&insertions, &consenses).len(), 2);
     }
 
     #[test]
@@ -1239,7 +1332,7 @@ mod tests {
         // only one read exceeds 2x the longer allele -> below the 2-read threshold (artifact case)
         let consenses = vec![consensus_of_len(30), consensus_of_len(30)];
         let insertions = vec!["A".repeat(28), "A".repeat(30), "A".repeat(474)];
-        assert!(!expansion_outlier_flagged(&insertions, &consenses));
+        assert!(expansion_outliers(&insertions, &consenses).is_empty());
     }
 
     #[test]
@@ -1256,7 +1349,7 @@ mod tests {
         // the expansion is already captured as an allele; no read is 2x longer -> not flagged
         let consenses = vec![consensus_of_len(30), consensus_of_len(3000)];
         let insertions = vec!["A".repeat(30), "A".repeat(2900), "A".repeat(3100)];
-        assert!(!expansion_outlier_flagged(&insertions, &consenses));
+        assert!(expansion_outliers(&insertions, &consenses).is_empty());
     }
 
     #[test]
@@ -1349,6 +1442,7 @@ mod tests {
             somatic: false,
             unphased: None,
             find_outliers: false,
+            untagged_baseline: crate::untagged::DEFAULT_BASELINE,
             min_haplotype_fraction: 0.1,
             threads: 1,
             sample: None,
@@ -1404,6 +1498,7 @@ mod tests {
             somatic: false,
             unphased: Some(crate::PhasingStrategy::Ward),
             find_outliers: false,
+            untagged_baseline: crate::untagged::DEFAULT_BASELINE,
             min_haplotype_fraction: 0.1,
             threads: 1,
             sample: None,
@@ -1452,6 +1547,7 @@ mod tests {
             somatic: false,
             unphased: Some(crate::PhasingStrategy::Ward),
             find_outliers: false,
+            untagged_baseline: crate::untagged::DEFAULT_BASELINE,
             min_haplotype_fraction: 0.1,
             threads: 1,
             sample: None,
@@ -1507,6 +1603,7 @@ mod tests {
             somatic: true,
             unphased: None,
             find_outliers: false,
+            untagged_baseline: crate::untagged::DEFAULT_BASELINE,
             min_haplotype_fraction: 0.1,
             threads: 1,
             sample: None,
@@ -1569,6 +1666,7 @@ mod tests {
             // this sample is aligned without HP tags, so only the unphased path returns reads
             unphased: Some(crate::PhasingStrategy::Ward),
             find_outliers: false,
+            untagged_baseline: crate::untagged::DEFAULT_BASELINE,
             min_haplotype_fraction: 0.1,
             threads: 1,
             sample: None,
@@ -1636,6 +1734,7 @@ mod tests {
             somatic: false,
             unphased: None,
             find_outliers: false,
+            untagged_baseline: crate::untagged::DEFAULT_BASELINE,
             min_haplotype_fraction: 0.1,
             threads: 1,
             sample: None,
@@ -1677,6 +1776,7 @@ mod tests {
             sliced: true,
             clipped: Default::default(),
             tagged: Default::default(),
+            untagged_long: vec![],
         };
         for &(phase, copies, n) in spec {
             let target = match phase {
@@ -1716,6 +1816,95 @@ mod tests {
         assert_eq!(record.ps, Some(7));
         // the untagged reads do not take part
         assert_eq!(allele_lengths(&record), (20, 40));
+    }
+
+    #[test]
+    fn phased_run_flags_long_untagged_reads_without_changing_the_call() {
+        // alleles of 20 and 40 bp; two untagged reads of 200 bp passed the CIGAR screen
+        let mut reads = sliced_reads(&[(1, 10, 5), (2, 20, 5)], Some(7));
+        reads.untagged_long = vec![b"CA".repeat(100); 2];
+        let record =
+            genotype_with_extracted_reads(&mut test_repeat(), reads, &fast_phased_cli(3)).unwrap();
+        assert!(record.flags.contains("EXPANSION_OUTLIER"), "{}", record.flags);
+        assert_eq!(record.outliers.matches(&"CA".repeat(100)).count(), 2);
+        assert_eq!(allele_lengths(&record), (20, 40));
+        assert_eq!(record.ps, Some(7));
+    }
+
+    #[test]
+    fn phased_run_flags_long_reads_within_a_haplotype() {
+        // haplotype 2 is called at 40 bp, but two of its reads carry 300 bp
+        let reads = sliced_reads(&[(1, 10, 5), (2, 20, 6), (2, 150, 2)], Some(7));
+        let record =
+            genotype_with_extracted_reads(&mut test_repeat(), reads, &fast_phased_cli(3)).unwrap();
+        assert!(record.flags.contains("EXPANSION_OUTLIER"), "{}", record.flags);
+        assert_eq!(allele_lengths(&record), (20, 40));
+    }
+
+    #[test]
+    fn phased_run_does_not_flag_a_single_long_read() {
+        let mut reads = sliced_reads(&[(1, 10, 5), (2, 20, 5)], Some(7));
+        reads.untagged_long = vec![b"CA".repeat(100)];
+        let record =
+            genotype_with_extracted_reads(&mut test_repeat(), reads, &fast_phased_cli(3)).unwrap();
+        assert!(!record.flags.contains("EXPANSION_OUTLIER"), "{}", record.flags);
+        assert!(record.outliers.is_empty());
+    }
+
+    /// Modelled on C9orf72 in a carrier: both haplotypes tagged with normal-length reads, the
+    /// expansion carried by untagged reads, 3 spanning (7 kb) and 15 clipped at 6 kb.
+    fn c9_like_reads(untagged_clipped: usize) -> parse_bam::Reads {
+        let mut reads = sliced_reads(&[(1, 42, 6), (2, 42, 7), (0, 42, 2), (0, 3500, 3)], Some(7));
+        reads.tagged[0] += untagged_clipped;
+        reads.clipped[0] = vec![6000; untagged_clipped];
+        reads
+    }
+
+    #[test]
+    fn untagged_expansion_overrides_the_phased_call() {
+        let record = genotype_with_extracted_reads(
+            &mut test_repeat(),
+            c9_like_reads(15),
+            &fast_phased_cli(3),
+        )
+        .unwrap();
+        assert!(record.flags.contains("UNTAGGED_FALLBACK"), "{}", record.flags);
+        assert_eq!(record.ps, None);
+        assert_eq!(allele_lengths(&record), (84, 7000));
+    }
+
+    #[test]
+    fn clipped_untagged_reads_at_a_normal_untagged_share_keep_the_phased_call() {
+        // the same clips, but untagged reads are as common as in the rest of the sample
+        let mut cli = fast_phased_cli(3);
+        cli.untagged_baseline = 0.5;
+        let record =
+            genotype_with_extracted_reads(&mut test_repeat(), c9_like_reads(15), &cli).unwrap();
+        assert!(!record.flags.contains("UNTAGGED_FALLBACK"), "{}", record.flags);
+        assert!(record.flags.contains("UNSPANNED_EXPANSION"), "{}", record.flags);
+        assert_eq!(record.ps, Some(7));
+    }
+
+    #[test]
+    fn many_untagged_reads_like_the_called_alleles_keep_the_phased_call() {
+        // a phase-block edge: half the reads untagged, but they look like the tagged ones
+        let reads = sliced_reads(&[(1, 10, 5), (2, 20, 5), (0, 10, 5), (0, 20, 5)], Some(7));
+        let record =
+            genotype_with_extracted_reads(&mut test_repeat(), reads, &fast_phased_cli(3)).unwrap();
+        assert!(!record.flags.contains("UNTAGGED_FALLBACK"), "{}", record.flags);
+        assert_eq!(record.ps, Some(7));
+        assert_eq!(allele_lengths(&record), (20, 40));
+    }
+
+    #[test]
+    fn untagged_excess_is_relative_to_the_sample() {
+        // 20 of 38 reads untagged
+        assert!(untagged_excess([20, 6, 12], 0.1, 3));
+        assert!(!untagged_excess([20, 6, 12], 0.4, 3));
+        // 4 of 40 (10%) at a 5% baseline is 2x, but not 15 points above it
+        assert!(!untagged_excess([4, 18, 18], 0.05, 3));
+        // fewer than --support untagged reads
+        assert!(!untagged_excess([2, 1, 1], 0.05, 3));
     }
 
     #[test]
