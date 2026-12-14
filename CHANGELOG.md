@@ -31,11 +31,16 @@ All notable changes to STRdust are documented here.
 
 ### Changed
 
-- **jemalloc is now the memory allocator, which makes multithreaded runs several times
-  faster.** The static Linux binary used musl's allocator, which lets one thread allocate at a
-  time: with `-t 16`, a run over the 429,000 TRExplorer loci of chr1 on a 30x ONT CRAM took
-  610 s (slower than the 437 s with `-t 4`), and more time went to the kernel than to STRdust
-  itself. With jemalloc it took 143 s, with byte-identical output and the same peak memory.
+- **jemalloc is now the memory allocator, which makes multithreaded runs faster, up to 4x on
+  dense catalogs.** The static Linux binary used musl's allocator, which lets one thread
+  allocate at a time: with `-t 16`, a run over the 429,000 TRExplorer loci of chr1 on a 30x
+  ONT CRAM took 610 s (slower than the 437 s with `-t 4`), and more time went to the kernel
+  than to STRdust itself. With jemalloc it took 143 s, with byte-identical output and the same
+  peak memory. On catalogs spread thinly over the genome the gain is smaller, as reading the
+  CRAM then takes a larger share: with `-t 16`, the 50,000 GIAB tier-1 loci went from 3:48 to
+  3:03 (CPU time 46 to 34 minutes) and the 43,000 loci of stage B from 3:09 to 3:01 (36 to 33
+  minutes). Calls were identical on both, and with `--mode sensitive`, `--unphased ward`,
+  `--unphased dbscan` and the pathogenic catalog.
   Building with `--no-default-features` falls back to the system allocator. This needed a fix
   in rust-htslib: `faidx::fetch_seq` handed htslib's buffer to Rust's allocator to free, which
   only works while both use the same malloc (and crashed with jemalloc).
