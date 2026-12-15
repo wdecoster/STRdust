@@ -639,14 +639,14 @@ pub fn get_overlapping_reads(
     unphased: bool,
     max_number_reads: isize,
     min_mapq: u8,
-) -> Option<Reads> {
+) -> Result<Option<Reads>, String> {
     let tid = bam
         .header()
         .tid(repeat.chrom.as_bytes())
         .unwrap_or_else(|| panic!("Invalid chromosome {}", repeat.chrom));
     // repeat.start is 1-based, but bam.fetch expects 0-based half-open coordinates
     bam.fetch((tid, repeat.start - 1, repeat.end))
-        .unwrap_or_else(|err| panic!("Failure to extract reads from bam for {repeat}:\n{err}"));
+        .map_err(|err| format!("Failure to extract reads for {repeat}: {err}"))?;
 
     // Create struct and populate directly
     let mut reads = Reads {
@@ -662,7 +662,7 @@ pub fn get_overlapping_reads(
 
     // extract sequences spanning the repeat locus
     for r in bam.rc_records() {
-        let r = r.unwrap_or_else(|err| panic!("Error reading BAM file in region {repeat}:\n{err}"));
+        let r = r.map_err(|err| format!("Error reading reads for {repeat}: {err}"))?;
         // skip poorly mapped reads and reads that do not span the repeat locus
         if r.mapq() < min_mapq
             || r.reference_start() > repeat.start.into()
@@ -698,10 +698,10 @@ pub fn get_overlapping_reads(
                 "Cannot genotype {repeat}: no phased reads found. Use --unphased to genotype unphased reads."
             );
         }
-        None
+        Ok(None)
     } else if max_number_reads == -1 {
         // if max_number_reads is -1, use all reads without downsampling
-        Some(reads)
+        Ok(Some(reads))
     } else {
         // if more than <max_number_reads> spanning reads are found, randomly select just <max_number_reads> items
         // if unphased, just select <max_number_reads> reads from phase 0
@@ -712,7 +712,7 @@ pub fn get_overlapping_reads(
         downsample_reads_inplace(&mut reads.phase1, max_number_reads / 2);
         downsample_reads_inplace(&mut reads.phase2, max_number_reads / 2);
 
-        Some(reads)
+        Ok(Some(reads))
     }
 }
 
@@ -803,7 +803,7 @@ fn test_get_overlapping_reads() {
     };
     let unphased = false;
     let mut bam = create_bam_reader(&bam, &fasta);
-    let _reads = get_overlapping_reads(&mut bam, &repeat, unphased, 60, 10);
+    let _reads = get_overlapping_reads(&mut bam, &repeat, unphased, 60, 10).unwrap();
 }
 
 #[test]
@@ -827,6 +827,7 @@ fn test_get_overlapping_reads_url() {
     let unphased = true;
     let mut bam = create_bam_reader(&bam, &fasta);
     let reads = get_overlapping_reads(&mut bam, &repeat, unphased, 60, 10)
+        .unwrap()
         .expect("Expected spanning reads from the remote CRAM");
     // the locus had 20 spanning MAPQ60 reads when this test was written; assert loosely
     // so a re-release of the file upstream does not break the test

@@ -20,7 +20,7 @@ cargo build --release
 
 ## Quick start
 
-STRdust takes an indexed reference FASTA and an indexed BAM or CRAM (local path or URL). It writes the VCF to stdout and its log to stderr.
+STRdust takes an indexed reference FASTA and an indexed BAM or CRAM (local path or URL). It writes the VCF to stdout and its log to stderr. Reads that cannot be read, as happens with remote files, are retried three times over about half a minute. If a locus still could not be genotyped, the other loci are written, but STRdust exits with status 1: the VCF is then incomplete.
 
 ```bash
 # Reads phased with HP tags (WhatsHap, HiPhase, longphase, ...): the default

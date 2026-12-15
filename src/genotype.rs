@@ -199,6 +199,8 @@ enum ReadCheckResult {
     QuickReference,
     /// Reads need full alignment
     NeedsAlignment(Box<parse_bam::Reads>),
+    /// The reads could not be fetched or read, e.g. a remote CRAM that failed mid-stream
+    Failed(String),
 }
 
 /// Check if locus appears to be homozygous reference by examining CIGAR of first N reads
@@ -234,8 +236,9 @@ fn check_quick_reference_and_collect_reads(
             max_number_reads,
             min_mapq,
         ) {
-            Some(reads) => ReadCheckResult::NeedsAlignment(Box::new(reads)),
-            None => ReadCheckResult::NoCoverage,
+            Ok(Some(reads)) => ReadCheckResult::NeedsAlignment(Box::new(reads)),
+            Ok(None) => ReadCheckResult::NoCoverage,
+            Err(e) => ReadCheckResult::Failed(e),
         };
     }
 
@@ -250,15 +253,19 @@ fn check_quick_reference_and_collect_reads(
         .tid(repeat.chrom.as_bytes())
         .unwrap_or_else(|| panic!("Invalid chromosome {}", repeat.chrom));
 
-    // Fetch reads spanning the locus - panic on fetch failure
-    bam.fetch((tid, repeat.start - 1, repeat.end))
-        .unwrap_or_else(|err| panic!("Failure to extract reads from bam for {repeat}:\n{err}"));
+    // Fetch reads spanning the locus. A failure is an error for this locus, not a no-call:
+    // skipping unreadable reads would genotype it from whatever happened to be read.
+    if let Err(err) = bam.fetch((tid, repeat.start - 1, repeat.end)) {
+        return ReadCheckResult::Failed(format!("Failure to extract reads for {repeat}: {err}"));
+    }
 
     // Collect all spanning reads while checking first N for quick reference
     for r in bam.records() {
         let r = match r {
             Ok(record) => record,
-            Err(_) => continue,
+            Err(err) => {
+                return ReadCheckResult::Failed(format!("Error reading reads for {repeat}: {err}"));
+            }
         };
 
         // Skip poorly mapped reads or reads that don't fully span
@@ -910,6 +917,10 @@ fn genotype_repeat(
         args.mapq,
     );
 
+    if let ReadCheckResult::Failed(e) = read_check {
+        return Err(e);
+    }
+
     // Handle no coverage case early - skip all expensive operations
     if let ReadCheckResult::NoCoverage = read_check {
         // Open FASTA reader to get reference sequence for missing genotype
@@ -1369,8 +1380,9 @@ mod tests {
         let unphased = false;
         let repeat_compressed_reference = repeat.make_repeat_compressed_sequence(&fasta, flanking);
         let mut bam = parse_bam::create_bam_reader(&bam, &fasta);
-        let binding =
-            crate::parse_bam::get_overlapping_reads(&mut bam, &repeat, unphased, 60, 10).unwrap();
+        let binding = crate::parse_bam::get_overlapping_reads(&mut bam, &repeat, unphased, 60, 10)
+            .unwrap()
+            .unwrap();
         let read = binding.phase1.first().expect("No reads found");
         let aligner = minimap2::Aligner::builder()
             .map_ont()

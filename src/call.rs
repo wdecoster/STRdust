@@ -11,6 +11,15 @@ use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
+/// Loci left out of the VCF because of an error (reads that could not be fetched or read,
+/// a reference sequence that could not be retrieved, ...). Any makes the run exit non-zero:
+/// an incomplete VCF must not look like a finished one.
+static FAILED_LOCI: AtomicUsize = AtomicUsize::new(0);
+
+fn locus_failed(n: usize) {
+    FAILED_LOCI.fetch_add(n, Ordering::Relaxed);
+}
+
 use crate::{
     Cli, genotype, parse_bam,
     utils::{check_files_exist, human_compare},
@@ -23,6 +32,76 @@ struct TargetInfo {
     record_indices: Vec<usize>,
     /// reads ending in a large clip at the repeat (#34)
     clipped: usize,
+}
+
+/// Extra attempts at a batch whose reads could not be fetched or read, and the pause before
+/// the first; each further pause is twice as long (5, 10, 20 s). Aimed at remote files, where
+/// a fetch can fail on a passing network or server problem.
+const BATCH_RETRIES: u32 = 3;
+const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run `attempt` until it succeeds or `retries` extra attempts have failed, pausing before
+/// each retry. `attempt` gets the number of earlier failures. Returns the last error.
+fn with_retries<T>(
+    retries: u32,
+    delay: std::time::Duration,
+    what: &str,
+    mut attempt: impl FnMut(u32) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut tried = 0;
+    loop {
+        match attempt(tried) {
+            Ok(v) => return Ok(v),
+            Err(e) if tried < retries => {
+                let pause = delay * 2u32.pow(tried);
+                tried += 1;
+                // shown without RUST_LOG: a retry is worth seeing in a workflow log
+                eprintln!("WARNING: {what} failed ({e}); retry {tried} of {retries} in {pause:?}");
+                std::thread::sleep(pause);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Genotype a batch, retrying with a newly opened reader when its reads could not be read:
+/// after a failed fetch or read the reader's stream may be unusable. The new reader replaces
+/// the old one for the batches that follow. Every locus of the batch ends up either in the
+/// result or counted as failed, once.
+fn genotype_batch(
+    batch: &Batch,
+    bam: &mut bam::IndexedReader,
+    args: &Cli,
+    reopen: impl Fn() -> bam::IndexedReader,
+) -> Vec<crate::vcf::VCFRecord> {
+    let what = format!("batch {}:{}-{}", batch.chromosome, batch.start, batch.end);
+    let result = with_retries(BATCH_RETRIES, retry_delay(), &what, |tried| {
+        if tried > 0 {
+            *bam = reopen();
+        }
+        process_batch(batch, bam, args)
+    });
+    match result {
+        Ok((records, failed)) => {
+            locus_failed(failed);
+            records
+        }
+        Err(e) => {
+            error!("Failed processing {what}: {e}");
+            locus_failed(batch.repeats.len());
+            Vec::new()
+        }
+    }
+}
+
+/// The pause before the first retry. STRDUST_RETRY_DELAY_MS overrides it, so that tests of
+/// the failure path do not wait.
+fn retry_delay() -> std::time::Duration {
+    std::env::var("STRDUST_RETRY_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(RETRY_DELAY)
 }
 
 /// Process a batch of nearby STR targets with optimized single-fetch approach
@@ -38,7 +117,7 @@ fn process_batch(
     batch: &Batch,
     bam: &mut bam::IndexedReader,
     args: &Cli,
-) -> Result<Vec<crate::vcf::VCFRecord>, String> {
+) -> Result<(Vec<crate::vcf::VCFRecord>, usize), String> {
     // Get chromosome tid and do fetch in one scope
     let tid = match bam.header().tid(batch.chromosome.as_bytes()) {
         Some(t) => t,
@@ -138,6 +217,8 @@ fn process_batch(
 
     // Process each target based on what we learned
     let mut results = Vec::new();
+    // loci left out for an error that retrying would not fix
+    let mut failed = 0;
 
     for (target_idx, repeat) in batch.repeats.iter().enumerate() {
         match target_info.get(&target_idx) {
@@ -147,12 +228,8 @@ fn process_batch(
                 if args.debug {
                     repeat_mut.set_time_stamp();
                 }
-                match genotype::genotype_repeat_singlethreaded(&mut repeat_mut, args, bam) {
-                    Ok(vcf_record) => results.push(vcf_record),
-                    Err(e) => {
-                        error!("Problem processing {repeat}: {e}");
-                    }
-                }
+                // reads that could not be fetched or read fail the batch, which is retried
+                results.push(genotype::genotype_repeat_singlethreaded(&mut repeat_mut, args, bam)?);
             }
             // --support reads clipped at the repeat may mean an allele the reads do not span,
             // so the locus is genotyped rather than assumed reference (#34)
@@ -176,6 +253,7 @@ fn process_batch(
                         Some(seq) => seq,
                         None => {
                             error!("Cannot get reference sequence for {repeat}");
+                            failed += 1;
                             continue;
                         }
                     };
@@ -215,12 +293,12 @@ fn process_batch(
                     if args.debug {
                         repeat_mut.set_time_stamp();
                     }
-                    match genotype::genotype_repeat_singlethreaded(&mut repeat_mut, args, bam) {
-                        Ok(vcf_record) => results.push(vcf_record),
-                        Err(e) => {
-                            error!("Problem processing {repeat}: {e}");
-                        }
-                    }
+                    // reads that could not be fetched or read fail the batch, which is retried
+                    results.push(genotype::genotype_repeat_singlethreaded(
+                        &mut repeat_mut,
+                        args,
+                        bam,
+                    )?);
                     continue;
                 }
 
@@ -241,13 +319,14 @@ fn process_batch(
                     Ok(vcf_record) => results.push(vcf_record),
                     Err(e) => {
                         error!("Problem processing {repeat}: {e}");
+                        failed += 1;
                     }
                 }
             }
         }
     }
 
-    Ok(results)
+    Ok((results, failed))
 }
 
 /// Gather the per-haplotype sequences of one target from the batch's records.
@@ -557,22 +636,14 @@ pub fn genotype_repeats(args: Cli) {
         // The indexedreader is created once and passed on to the function
         let mut bam = parse_bam::create_bam_reader(&args.bam, &args.fasta);
         for batch in &batches {
-            match process_batch(batch, &mut bam, &args) {
-                Ok(vcf_records) => {
-                    for record in vcf_records {
-                        writeln!(handle, "{record}").expect("Failed writing the result.");
-                        pb.inc(1); // Increment progress for each locus
-                    }
-                }
-                Err(e) => {
-                    error!(
-                        "Failed processing batch {}:{}-{}: {}",
-                        batch.chromosome, batch.start, batch.end, e
-                    );
-                    // Still increment for failed loci
-                    pb.inc(batch.repeats.len() as u64);
-                }
+            let records = genotype_batch(batch, &mut bam, &args, || {
+                parse_bam::create_bam_reader(&args.bam, &args.fasta)
+            });
+            for record in records {
+                writeln!(handle, "{record}").expect("Failed writing the result.");
             }
+            // every locus counts, written or failed
+            pb.inc(batch.repeats.len() as u64);
         }
     } else if args.sorted {
         // output is sorted by chrom, start and end
@@ -621,21 +692,9 @@ pub fn genotype_repeats(args: Cli) {
                         break;
                     };
                     let records = reader_pool.with_reader(|reader| {
-                        match process_batch(batch, reader, &args) {
-                            Ok(vcf_records) => {
-                                pb.inc(vcf_records.len() as u64);
-                                vcf_records
-                            }
-                            Err(e) => {
-                                error!(
-                                    "Failed processing batch {}:{}-{}: {}",
-                                    batch.chromosome, batch.start, batch.end, e
-                                );
-                                pb.inc(batch.repeats.len() as u64);
-                                Vec::new()
-                            }
-                        }
+                        genotype_batch(batch, reader, &args, || reader_pool.new_reader())
                     });
+                    pb.inc(batch.repeats.len() as u64);
                     // an empty batch is still sent: the writer waits for every index
                     tx.send((index, records))
                         .expect("Output writer stopped early");
@@ -656,24 +715,24 @@ pub fn genotype_repeats(args: Cli) {
 
         batches.par_iter().for_each(|batch| {
             // Get thread-local BAM reader from pool
-            reader_pool.with_reader(|reader| {
-                match process_batch(batch, reader, &args) {
-                    Ok(vcf_records) => {
-                        for record in vcf_records {
-                            println!("{record}");
-                            pb.inc(1); // Increment progress for each locus
-                        }
-                    }
-                    Err(e) => {
-                        error!(
-                            "Failed processing batch {}:{}-{}: {}",
-                            batch.chromosome, batch.start, batch.end, e
-                        );
-                        pb.inc(batch.repeats.len() as u64);
-                    }
-                }
+            let records = reader_pool.with_reader(|reader| {
+                genotype_batch(batch, reader, &args, || reader_pool.new_reader())
             });
+            for record in records {
+                println!("{record}");
+            }
+            pb.inc(batch.repeats.len() as u64);
         });
+    }
+    pb.finish_and_clear();
+    handle.flush().expect("Failed writing the result.");
+    let failed = FAILED_LOCI.load(Ordering::Relaxed);
+    if failed > 0 {
+        eprintln!(
+            "ERROR: {failed} of {num_intervals} loci could not be genotyped and are missing from \
+             the VCF (see the errors above). The VCF is incomplete."
+        );
+        std::process::exit(1);
     }
 }
 
@@ -715,4 +774,30 @@ fn untagged_reads_are_extracted_only_when_they_look_long() {
     // no spanning tagged read to compare with: every spanning untagged read qualifies
     let mut none: [Vec<usize>; 3] = Default::default();
     assert_eq!(long_untagged(&mut none, &untagged, &phase0).len(), 3);
+}
+
+#[test]
+fn a_batch_is_retried_until_it_succeeds() {
+    let mut calls = 0;
+    let result = with_retries(3, std::time::Duration::ZERO, "test", |tried| {
+        calls += 1;
+        assert_eq!(tried, calls - 1, "each attempt is told how many failed before it");
+        if calls < 3 {
+            Err(format!("failure {calls}"))
+        } else {
+            Ok(calls)
+        }
+    });
+    assert_eq!(result, Ok(3));
+}
+
+#[test]
+fn a_batch_that_keeps_failing_gives_up_with_the_last_error() {
+    let mut calls = 0;
+    let result: Result<(), String> = with_retries(3, std::time::Duration::ZERO, "test", |_| {
+        calls += 1;
+        Err(format!("failure {calls}"))
+    });
+    assert_eq!(calls, 4, "one attempt and three retries");
+    assert_eq!(result, Err("failure 4".to_string()));
 }

@@ -2,7 +2,7 @@
 
 All notable changes to STRdust are documented here.
 
-## [Unreleased]
+## [1.7.1]
 
 ### Changed
 
@@ -13,6 +13,17 @@ All notable changes to STRdust are documented here.
 
 ### Fixed
 
+- **A run that leaves loci out of the VCF now exits with status 1.** When the reads of a
+  locus could not be fetched or read (e.g. a remote CRAM failing mid-run), the error was
+  logged, the locus was left out, and STRdust still exited 0, so an incomplete VCF passed for
+  a finished one. A batch of loci whose reads could not be read is now retried up to three
+  times, with a newly opened reader and pauses of 5, 10 and 20 s, which rides out a passing
+  network or server problem; a retry is logged as a warning. If it still fails, the run goes
+  on to genotype the other loci, then reports how many loci are missing and exits 1. Before,
+  a reader whose stream had failed was also reused for the following batches, which could
+  then fail too. A read error at a locus without reads in its batch also used to be
+  skipped silently, genotyping the locus from the reads that happened to be readable, or
+  ended the run with a panic: both are now errors for that locus.
 - `--pathogenic` no longer caches an HTTP error page as the catalog: a download that fails
   with an error status, or that is not a BED file, is treated like a network failure, so the
   cached catalog is used if there is one.

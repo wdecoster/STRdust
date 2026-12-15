@@ -28,6 +28,11 @@ impl BamReaderPool {
         Self { bam_path, fasta_path, creation_lock: Mutex::new(()) }
     }
 
+    /// A newly opened reader, to replace one whose stream failed
+    pub fn new_reader(&self) -> IndexedReader {
+        self.create_reader()
+    }
+
     /// Create a BAM reader (serialized for htslib safety)
     fn create_reader(&self) -> IndexedReader {
         // Serialize reader creation to prevent concurrent htslib index operations
