@@ -119,7 +119,7 @@ fn test_pathogenic_cache_behavior() {
 
     // Clear any existing cache
     let cache_dir = cache_dir().join("strdust");
-    let cache_file = cache_dir.join("STRchive-disease-loci.hg38.TRGT.bed");
+    let cache_file = cache_dir.join("STRchive-disease-loci.hg38.longTR.bed");
     let _ = fs::remove_file(&cache_file);
 
     // Create temporary test files
@@ -226,7 +226,7 @@ fn test_pathogenic_full_workflow() {
 
     // Clear cache to ensure fresh download
     let cache_dir = cache_dir().join("strdust");
-    let cache_file = cache_dir.join("STRchive-disease-loci.hg38.TRGT.bed");
+    let cache_file = cache_dir.join("STRchive-disease-loci.hg38.longTR.bed");
     let _ = fs::remove_file(&cache_file);
 
     // Run with --pathogenic flag

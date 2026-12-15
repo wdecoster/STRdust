@@ -23,6 +23,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rust-htslib 0.50.0",
+ "serde_json",
  "tikv-jemallocator",
  "url",
 ]

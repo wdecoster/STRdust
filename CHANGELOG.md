@@ -2,6 +2,23 @@
 
 All notable changes to STRdust are documented here.
 
+## [Unreleased]
+
+### Changed
+
+- **`--pathogenic` uses the latest STRchive release** instead of the file on STRchive's main
+  branch, and the VCF header records which one: `##catalog=STRchive <release> (<url>),
+  retrieved <date>`. STRdust looks up the latest release at most once every 7 days, downloads
+  a new one once, and otherwise uses its cache.
+
+### Fixed
+
+- `--pathogenic` no longer caches an HTTP error page as the catalog: a download that fails
+  with an error status, or that is not a BED file, is treated like a network failure, so the
+  cached catalog is used if there is one.
+- The VCF header descriptions of `DISCORDANT_LENGTH` and `DBSCAN_RB` named `--phasing both`;
+  the option is `--unphased both`.
+
 ## [1.7.0]
 
 ### Added
@@ -12,10 +29,11 @@ All notable changes to STRdust are documented here.
   present when at least 20% of its windows are covered, so X0 and XXY samples get the right
   list too; the windows stay off the chrX ends, where the pseudoautosomal regions are. The
   depths and the decision are logged. On 433 ONT genomes with recorded sex, 428 calls agreed
-  with the record. chrX fell at 0.42-0.66x (one copy, 252 samples) or 0.79-1.46x (two copies,
-  181), and chrY was covered in at least 67% of its windows or at most 7%. Four of the five
-  disagreements had a clear signal against the record (XY, XX twice, X0), and one sat between
-  the two groups (0.66x, which the ambiguity warning flags). About 11 seconds per sample.
+  with the record, and the other five with somalier: the records were wrong (one of them, X0,
+  presumably an artefact of cell line transformation). chrX fell at 0.42-0.66x (one copy, 252
+  samples) or 0.79-1.46x (two copies, 181), and chrY was covered in at least 67% of its
+  windows or at most 7%. One sample sat between the two groups (0.66x, which the ambiguity
+  warning flags). About 11 seconds per sample.
 
 - **`UNTAGGED_FALLBACK`: a phased call gives way to clustering when an expansion's reads lost
   their HP tags.** The reads of a long expansion end clipped at the repeat or split into
