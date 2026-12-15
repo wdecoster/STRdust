@@ -1,6 +1,6 @@
 # Accuracy, speed and memory
 
-For how the current release compares with other genotypers, see the [living TR benchmark dashboard](https://wdecoster.github.io/gigabaseorgigabyte/trbench/), which follows each new release of the tested tools on nanopore data. In [a published benchmark of repeat genotypers](https://www.biorxiv.org/content/10.64898/2026.02.28.708646v1), STRdust v0.16.0 was the best of the tested tools at detecting pathogenic alleles.
+For how the current release compares with other genotypers, see the [living TR benchmark dashboard](https://wdecoster.github.io/gigabaseorgigabyte/trbench/), which follows each new release of the tested tools on nanopore data.
 
 The measurements below come from one sample and one chemistry unless stated otherwise. The ordering between settings should carry over to other data; the absolute numbers should not be quoted as universal.
 
