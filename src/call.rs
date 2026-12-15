@@ -11,6 +11,15 @@ use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
+/// Loci left out of the VCF because of an error (reads that could not be fetched or read,
+/// a reference sequence that could not be retrieved, ...). Any makes the run exit non-zero:
+/// an incomplete VCF must not look like a finished one.
+static FAILED_LOCI: AtomicUsize = AtomicUsize::new(0);
+
+fn locus_failed(n: usize) {
+    FAILED_LOCI.fetch_add(n, Ordering::Relaxed);
+}
+
 use crate::{
     Cli, genotype, parse_bam,
     utils::{check_files_exist, human_compare},
@@ -151,6 +160,7 @@ fn process_batch(
                     Ok(vcf_record) => results.push(vcf_record),
                     Err(e) => {
                         error!("Problem processing {repeat}: {e}");
+                        locus_failed(1);
                     }
                 }
             }
@@ -176,6 +186,7 @@ fn process_batch(
                         Some(seq) => seq,
                         None => {
                             error!("Cannot get reference sequence for {repeat}");
+                            locus_failed(1);
                             continue;
                         }
                     };
@@ -219,6 +230,7 @@ fn process_batch(
                         Ok(vcf_record) => results.push(vcf_record),
                         Err(e) => {
                             error!("Problem processing {repeat}: {e}");
+                            locus_failed(1);
                         }
                     }
                     continue;
@@ -241,6 +253,7 @@ fn process_batch(
                     Ok(vcf_record) => results.push(vcf_record),
                     Err(e) => {
                         error!("Problem processing {repeat}: {e}");
+                        locus_failed(1);
                     }
                 }
             }
@@ -569,6 +582,7 @@ pub fn genotype_repeats(args: Cli) {
                         "Failed processing batch {}:{}-{}: {}",
                         batch.chromosome, batch.start, batch.end, e
                     );
+                    locus_failed(batch.repeats.len());
                     // Still increment for failed loci
                     pb.inc(batch.repeats.len() as u64);
                 }
@@ -631,6 +645,7 @@ pub fn genotype_repeats(args: Cli) {
                                     "Failed processing batch {}:{}-{}: {}",
                                     batch.chromosome, batch.start, batch.end, e
                                 );
+                                locus_failed(batch.repeats.len());
                                 pb.inc(batch.repeats.len() as u64);
                                 Vec::new()
                             }
@@ -669,11 +684,22 @@ pub fn genotype_repeats(args: Cli) {
                             "Failed processing batch {}:{}-{}: {}",
                             batch.chromosome, batch.start, batch.end, e
                         );
+                        locus_failed(batch.repeats.len());
                         pb.inc(batch.repeats.len() as u64);
                     }
                 }
             });
         });
+    }
+    pb.finish_and_clear();
+    handle.flush().expect("Failed writing the result.");
+    let failed = FAILED_LOCI.load(Ordering::Relaxed);
+    if failed > 0 {
+        eprintln!(
+            "ERROR: {failed} of {num_intervals} loci could not be genotyped and are missing from \
+             the VCF (see the errors above). The VCF is incomplete."
+        );
+        std::process::exit(1);
     }
 }
 
