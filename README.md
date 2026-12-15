@@ -2,7 +2,7 @@
 
 STRdust is a tandem repeat genotyper for long reads. It reports the length and sequence of each repeat allele in VCF format.
 
-STRdust was developed while investigating the [pathogenic GOLGA8A repeat expansion](https://www.nature.com/articles/s41588-026-02537-7), and its priority is finding expansions rather than nucleotide-precise lengths of every repeat. In [a benchmark of repeat genotypers](https://www.biorxiv.org/content/10.64898/2026.02.28.708646v1), STRdust v0.16.0 was the best of the tested tools at detecting pathogenic alleles, and less precise on the exact lengths of repeats without an expansion.
+STRdust was developed while investigating the [pathogenic GOLGA8A repeat expansion](https://www.nature.com/articles/s41588-026-02537-7), and its priority is finding expansions rather than nucleotide-precise lengths of every repeat. In [a benchmark of repeat genotypers](https://www.biorxiv.org/content/10.64898/2026.02.28.708646v1), STRdust was the best of the tested tools at detecting pathogenic alleles. Since then, the precision of allele lengths and sequences has improved considerably (see [Choosing a genotype priority](#choosing-a-genotype-priority)).
 
 **Contents:** [Installation](#installation) · [Quick start](#quick-start) · [Arguments](#all-arguments) · [Input and modes](#input-and-modes) · [Output](#output) · [Tuning](#tuning-and-hardcoded-parameters) · [Citation](#citation)
 
