@@ -4,7 +4,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-const LOCI: &str = "chr7\t153857297\t153857390\nchr7\t154408768\t154408805\nchr7\t154654403\t154654432\n";
+const LOCI: &str =
+    "chr7\t153857297\t153857390\nchr7\t154408768\t154408805\nchr7\t154654403\t154654432\n";
 
 fn setup(name: &str, corrupt: bool) -> (PathBuf, PathBuf) {
     let dir = std::env::temp_dir().join(format!("strdust_{name}_{}", std::process::id()));
@@ -26,6 +27,8 @@ fn setup(name: &str, corrupt: bool) -> (PathBuf, PathBuf) {
 
 fn run(bam: &PathBuf, bed: &PathBuf, threads: &str) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_STRdust"))
+        // the corruption is permanent: retry without the pauses meant for remote files
+        .env("STRDUST_RETRY_DELAY_MS", "1")
         .args(["-t", threads, "-R"])
         .arg(bed)
         .arg("test_data/chr7.fa.gz")
@@ -35,7 +38,10 @@ fn run(bam: &PathBuf, bed: &PathBuf, threads: &str) -> std::process::Output {
 }
 
 fn records(out: &std::process::Output) -> usize {
-    String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.starts_with('#')).count()
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .count()
 }
 
 #[test]
@@ -47,6 +53,7 @@ fn unreadable_reads_make_the_run_fail() {
         assert!(!out.status.success(), "-t {threads}: exit 0 with loci missing");
         assert!(records(&out) < 3, "-t {threads}: the corruption should hit some loci");
         assert!(stderr.contains("could not be genotyped"), "-t {threads}: {stderr}");
+        assert!(stderr.contains("retry 3 of 3"), "-t {threads}: failed batches are retried");
     }
     let _ = std::fs::remove_dir_all(bam.parent().unwrap());
 }
