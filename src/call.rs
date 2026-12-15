@@ -228,11 +228,8 @@ fn process_batch(
                 if args.debug {
                     repeat_mut.set_time_stamp();
                 }
-                match genotype::genotype_repeat_singlethreaded(&mut repeat_mut, args, bam) {
-                    Ok(vcf_record) => results.push(vcf_record),
-                    // reads that could not be fetched or read: the batch is retried
-                    Err(e) => return Err(e),
-                }
+                // reads that could not be fetched or read fail the batch, which is retried
+                results.push(genotype::genotype_repeat_singlethreaded(&mut repeat_mut, args, bam)?);
             }
             // --support reads clipped at the repeat may mean an allele the reads do not span,
             // so the locus is genotyped rather than assumed reference (#34)
@@ -296,10 +293,12 @@ fn process_batch(
                     if args.debug {
                         repeat_mut.set_time_stamp();
                     }
-                    match genotype::genotype_repeat_singlethreaded(&mut repeat_mut, args, bam) {
-                        Ok(vcf_record) => results.push(vcf_record),
-                        Err(e) => return Err(e),
-                    }
+                    // reads that could not be fetched or read fail the batch, which is retried
+                    results.push(genotype::genotype_repeat_singlethreaded(
+                        &mut repeat_mut,
+                        args,
+                        bam,
+                    )?);
                     continue;
                 }
 
