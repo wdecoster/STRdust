@@ -52,7 +52,7 @@ STRdust -r chr7:154654404-154654432 test_data/chr7.fa.gz test_data/small-test-ph
 
 The VCF's `ID` column gets the locus name where the catalog has one: from column 5 in STRchive BED files (e.g. `HD_HTT`), or `ID=` in column 4 of TRGT catalogs. Otherwise it is `.`.
 
-`--pathogenic` downloads the STRchive catalog from GitHub and caches it for 7 days (under `$XDG_CACHE_HOME/strdust` or `~/.cache/strdust`). That needs internet access, and the catalog can change between runs. On offline compute nodes, or for a cohort that should use one fixed catalog, download the [STRchive BED](https://github.com/dashnowlab/STRchive/tree/main/data/catalogs) once and pass it with `-R`.
+`--pathogenic` uses the catalog of the latest [STRchive release](https://github.com/dashnowlab/STRchive/releases), recorded in the VCF header as `##catalog=STRchive <release> (<url>), retrieved <date>`. STRdust checks GitHub for a new release at most once every 7 days, and caches the catalog under `$XDG_CACHE_HOME/strdust` (or `~/.cache/strdust`). Without internet access it uses the cached catalog, and without one it exits. For a cohort that should use exactly one catalog, download the BED of one release once and pass it with `-R`.
 
 ## Choosing options
 

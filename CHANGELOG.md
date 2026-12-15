@@ -2,6 +2,23 @@
 
 All notable changes to STRdust are documented here.
 
+## [Unreleased]
+
+### Changed
+
+- **`--pathogenic` uses the latest STRchive release** instead of the file on STRchive's main
+  branch, and the VCF header records which one: `##catalog=STRchive <release> (<url>),
+  retrieved <date>`. STRdust looks up the latest release at most once every 7 days, downloads
+  a new one once, and otherwise uses its cache.
+
+### Fixed
+
+- `--pathogenic` no longer caches an HTTP error page as the catalog: a download that fails
+  with an error status, or that is not a BED file, is treated like a network failure, so the
+  cached catalog is used if there is one.
+- The VCF header descriptions of `DISCORDANT_LENGTH` and `DBSCAN_RB` named `--phasing both`;
+  the option is `--unphased both`.
+
 ## [1.7.0]
 
 ### Added

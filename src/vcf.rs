@@ -763,7 +763,7 @@ impl PartialEq for VCFRecord {
 
 impl Eq for VCFRecord {}
 
-pub fn write_vcf_header(args: &Cli) {
+pub fn write_vcf_header(args: &Cli, catalog: Option<&str>) {
     // STRdust uses nothing beyond VCF 4.2, and declaring the oldest sufficient version
     // keeps the output readable by tooling that rejects versions it does not know.
     println!(r#"##fileformat=VCFv4.2"#);
@@ -776,6 +776,10 @@ pub fn write_vcf_header(args: &Cli) {
     println!(r#"##source=STRdust v{}"#, version);
     // write all arguments to the header
     println!(r#"##command=STRdust {}"#, std::env::args().collect::<Vec<String>>().join(" "));
+    // a downloaded catalog (--pathogenic) can change between runs: record which one this was
+    if let Some(catalog) = catalog {
+        println!(r#"##catalog={catalog}"#);
+    }
     // call faidx to make sure the fasta index exists, we'll need this anyway when genotyping
     let _ = faidx::Reader::from_path(&args.fasta)
         .unwrap_or_else(|err| panic!("Failed opening fasta: {err}"));
@@ -933,7 +937,7 @@ fn test_cli() -> Cli {
 #[cfg(test)]
 #[test]
 fn test_write_vcf_header_from_bam() {
-    write_vcf_header(&test_cli());
+    write_vcf_header(&test_cli(), None);
 }
 
 #[test]
@@ -980,7 +984,7 @@ fn test_write_vcf_header_from_name() {
         mode: crate::GenotypingMode::Sensitive,
         fast_flank: 10,
     };
-    write_vcf_header(&args);
+    write_vcf_header(&args, Some("STRchive v0.0.0 (https://example.org), retrieved 2026-01-01"));
 }
 
 #[test]

@@ -9,11 +9,151 @@ use std::fs::File;
 use std::io;
 use std::sync::Arc;
 
+const STRCHIVE_REPO: &str = "dashnowlab/STRchive";
+const STRCHIVE_PATH: &str = "data/catalogs/STRchive-disease-loci.hg38.longTR.bed";
+const STRCHIVE_CACHE_NAME: &str = "STRchive-disease-loci.hg38.longTR.bed";
+const STRCHIVE_RECHECK: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Which STRchive release a cached catalog is, where it came from and when it was retrieved
+#[derive(Clone, Debug, PartialEq)]
+struct CatalogSource {
+    release: String,
+    url: String,
+    retrieved: String,
+}
+
+impl CatalogSource {
+    fn new(release: &str) -> Self {
+        CatalogSource {
+            release: release.to_string(),
+            url: strchive_url(release),
+            retrieved: utc_date(std::time::SystemTime::now()),
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        let mut fields = s.trim().split('\t');
+        let (release, url, retrieved) = (fields.next()?, fields.next()?, fields.next()?);
+        (!release.is_empty()).then(|| CatalogSource {
+            release: release.to_string(),
+            url: url.to_string(),
+            retrieved: retrieved.to_string(),
+        })
+    }
+
+    fn to_line(&self) -> String {
+        format!("{}\t{}\t{}\n", self.release, self.url, self.retrieved)
+    }
+
+    fn header_value(&self) -> String {
+        format!("STRchive {} ({}), retrieved {}", self.release, self.url, self.retrieved)
+    }
+}
+
+fn strchive_url(release: &str) -> String {
+    format!("https://raw.githubusercontent.com/{STRCHIVE_REPO}/{release}/{STRCHIVE_PATH}")
+}
+
+fn is_fresh(path: &std::path::Path, max_age: std::time::Duration) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age < max_age)
+}
+
+/// The tag of a release, from the GitHub API's JSON for it
+fn release_tag(json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let tag = value.get("tag_name")?.as_str()?;
+    (!tag.is_empty()).then(|| tag.to_string())
+}
+
+/// Whether a download is a BED file rather than, say, an error page:
+/// a non-empty file whose first data line has a name, a start and an end
+fn looks_like_bed(body: &str) -> bool {
+    body.lines()
+        .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("track"))
+        .is_some_and(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            f.len() >= 3 && f[1].parse::<u64>().is_ok() && f[2].parse::<u64>().is_ok()
+        })
+}
+
+/// YYYY-MM-DD in UTC
+fn utc_date(t: std::time::SystemTime) -> String {
+    let days = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0) as i64;
+    // civil_from_days (Howard Hinnant)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Look up the latest STRchive release and download its catalog unless that is the cached one.
+/// Any failure, including an HTTP error status, is returned for the caller to fall back on.
+fn update_strchive(
+    cache_file: &std::path::Path,
+    source_file: &std::path::Path,
+    cached: Option<&CatalogSource>,
+) -> Result<CatalogSource, String> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent(concat!("STRdust/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let api = format!("https://api.github.com/repos/{STRCHIVE_REPO}/releases/latest");
+    let json = client
+        .get(&api)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.text())
+        .map_err(|e| format!("{api}: {e}"))?;
+    let release =
+        release_tag(&json).ok_or_else(|| format!("{api}: no release tag in the answer"))?;
+
+    let source = match cached {
+        // the cached catalog is still the latest release: only record that it was checked
+        Some(src) if src.release == release => {
+            CatalogSource { retrieved: utc_date(std::time::SystemTime::now()), ..src.clone() }
+        }
+        _ => {
+            let source = CatalogSource::new(&release);
+            eprintln!("Downloading STRchive {release}...");
+            let body = client
+                .get(&source.url)
+                .send()
+                .and_then(|r| r.error_for_status())
+                .and_then(|r| r.text())
+                .map_err(|e| format!("{}: {e}", source.url))?;
+            if !looks_like_bed(&body) {
+                return Err(format!("{}: the download is not a BED file", source.url));
+            }
+            fs::write(cache_file, &body).map_err(|e| format!("caching the catalog: {e}"))?;
+            eprintln!("Cached STRchive {release} to {}", cache_file.display());
+            source
+        }
+    };
+    fs::write(source_file, source.to_line()).map_err(|e| format!("caching the catalog: {e}"))?;
+    Ok(source)
+}
+
 #[derive(Debug)]
 pub struct RepeatIntervalIterator {
     current_index: usize,
     data: Vec<RepeatInterval>,
     pub num_intervals: usize,
+    /// Where a downloaded catalog came from, for the VCF header (`--pathogenic` only)
+    pub source: Option<String>,
 }
 
 impl RepeatIntervalIterator {
@@ -63,7 +203,12 @@ impl RepeatIntervalIterator {
             }
         };
 
-        RepeatIntervalIterator { current_index: 0, data: vec![repeat], num_intervals: 1 }
+        RepeatIntervalIterator {
+            current_index: 0,
+            data: vec![repeat],
+            num_intervals: 1,
+            source: None,
+        }
     }
 
     pub fn from_bed(region_file: &String, fasta: &str) -> Self {
@@ -108,7 +253,7 @@ impl RepeatIntervalIterator {
         }
         data.shrink_to_fit();
         let num_intervals = data.len();
-        RepeatIntervalIterator { current_index: 0, data, num_intervals }
+        RepeatIntervalIterator { current_index: 0, data, num_intervals, source: None }
     }
 
     /// The remaining intervals as a vector, moved out rather than cloned one by one
@@ -118,77 +263,47 @@ impl RepeatIntervalIterator {
         data
     }
 
+    /// The STRchive disease loci, from the latest STRchive release.
+    ///
+    /// The release is looked up on GitHub at most once every 7 days; in between, the cached
+    /// copy is used. A new release is downloaded once and then cached. When GitHub cannot be
+    /// reached, or answers with an error, the cached copy is used however old it is, and
+    /// without one STRdust exits. The release, URL and retrieval date go into the VCF header.
     pub fn pathogenic(fasta: &str) -> Self {
         let cache_dir = crate::utils::cache_dir().join("strdust");
-
-        // Create cache directory if it doesn't exist
         fs::create_dir_all(&cache_dir).expect("Failed to create cache directory");
+        let cache_file = cache_dir.join(STRCHIVE_CACHE_NAME);
+        let source_file = cache_dir.join(format!("{STRCHIVE_CACHE_NAME}.source"));
+        let cached = fs::read_to_string(&source_file)
+            .ok()
+            .and_then(|s| CatalogSource::parse(&s))
+            .filter(|_| cache_file.exists());
 
-        let cache_file = cache_dir.join("STRchive-disease-loci.hg38.TRGT.bed");
-
-        // Check if cached file exists and is recent (e.g., less than 7 days old)
-        let needs_download = if cache_file.exists() {
-            match fs::metadata(&cache_file) {
-                Ok(metadata) => {
-                    if let Ok(modified) = metadata.modified() {
-                        let age = std::time::SystemTime::now()
-                            .duration_since(modified)
-                            .unwrap_or(std::time::Duration::from_secs(0));
-                        age > std::time::Duration::from_secs(7 * 24 * 60 * 60) // 7 days
-                    } else {
-                        true // Can't get modification time, re-download
+        let source = match &cached {
+            Some(src) if is_fresh(&source_file, STRCHIVE_RECHECK) => src.clone(),
+            _ => match update_strchive(&cache_file, &source_file, cached.as_ref()) {
+                Ok(src) => src,
+                Err(e) => match cached {
+                    Some(src) => {
+                        eprintln!(
+                            "Could not check for a new STRchive release ({e}), using the cached {}",
+                            src.release
+                        );
+                        src
                     }
-                }
-                Err(_) => true, // Can't get metadata, re-download
-            }
-        } else {
-            true // File doesn't exist, download
-        };
-
-        // Download if needed
-        if needs_download {
-            eprintln!("Downloading pathogenic STR database...");
-            let url = "https://raw.githubusercontent.com/dashnowlab/STRchive/refs/heads/main/data/catalogs/STRchive-disease-loci.hg38.longTR.bed";
-            match reqwest::blocking::get(url) {
-                Ok(resp) => {
-                    match resp.text() {
-                        Ok(body) => {
-                            if let Err(e) = fs::write(&cache_file, &body) {
-                                eprintln!(
-                                    "Warning: Failed to cache pathogenic repeats data: {}",
-                                    e
-                                );
-                                // Continue with in-memory data
-                                return Self::from_string_data(&body, fasta);
-                            }
-                            eprintln!(
-                                "Cached pathogenic STR database to: {}",
-                                cache_file.display()
-                            );
-                        }
-                        Err(e) => {
-                            eprintln!("Failed to read response body: {}", e);
-                            std::process::exit(1);
-                        }
-                    }
-                }
-                Err(e) => {
-                    // If download fails but we have a cached version, use it even if old
-                    if cache_file.exists() {
-                        eprintln!("Download failed, using cached version: {}", e);
-                    } else {
-                        eprintln!("Failed to download pathogenic repeats database: {}", e);
+                    None => {
+                        eprintln!("Failed to download the STRchive catalog: {e}");
                         std::process::exit(1);
                     }
-                }
-            }
-        }
-
-        // Read from cached file
-        Self::from_bed(&cache_file.to_string_lossy().to_string(), fasta)
+                },
+            },
+        };
+        let mut repeats = Self::from_bed(&cache_file.to_string_lossy().to_string(), fasta);
+        repeats.source = Some(source.header_value());
+        repeats
     }
 
-    // Helper function to process data from string (for fallback)
+    #[cfg(test)]
     fn from_string_data(data: &str, fasta: &str) -> Self {
         Self::from_reader(data.as_bytes(), fasta)
     }
@@ -202,7 +317,12 @@ impl RepeatIntervalIterator {
             .filter(|repeat| repeat.end - repeat.start <= max_size)
             .collect();
         let num_intervals = filtered_data.len();
-        RepeatIntervalIterator { current_index: 0, data: filtered_data, num_intervals }
+        RepeatIntervalIterator {
+            current_index: 0,
+            data: filtered_data,
+            num_intervals,
+            source: self.source,
+        }
     }
 
     /// Test helper function to create a RepeatIntervalIterator from BED data string
@@ -217,7 +337,7 @@ impl RepeatIntervalIterator {
     #[cfg(test)]
     pub fn get_cache_file_path() -> std::path::PathBuf {
         let cache_dir = crate::utils::cache_dir().join("strdust");
-        cache_dir.join("STRchive-disease-loci.hg38.TRGT.bed")
+        cache_dir.join(STRCHIVE_CACHE_NAME)
     }
 }
 
@@ -578,6 +698,79 @@ chr19	45770205	45770266	CAG	ATXN1_CAG_61"#;
     }
 
     #[test]
+    fn strchive_release_tag_is_read_from_the_api_answer() {
+        assert_eq!(release_tag(r#"{"tag_name":"v2.30.0","name":"x"}"#), Some("v2.30.0".into()));
+        assert_eq!(release_tag(r#"{"message":"Not Found"}"#), None);
+        assert_eq!(release_tag(r#"{"tag_name":""}"#), None);
+        assert_eq!(release_tag("<html>rate limited</html>"), None);
+    }
+
+    #[test]
+    fn an_error_page_is_not_taken_for_a_catalog() {
+        assert!(looks_like_bed(MOCK_STRCHIVE_DATA));
+        assert!(looks_like_bed("#header\nchr1\t10\t20\tname"));
+        assert!(!looks_like_bed("404: Not Found"));
+        assert!(!looks_like_bed(""));
+        assert!(!looks_like_bed("<!DOCTYPE html>\n<html>"));
+    }
+
+    #[test]
+    fn catalog_source_survives_the_cache_and_names_the_release() {
+        let src = CatalogSource::new("v2.30.0");
+        assert_eq!(
+            src.url,
+            "https://raw.githubusercontent.com/dashnowlab/STRchive/v2.30.0/data/catalogs/STRchive-disease-loci.hg38.longTR.bed"
+        );
+        assert_eq!(CatalogSource::parse(&src.to_line()), Some(src.clone()));
+        assert!(src.header_value().starts_with("STRchive v2.30.0 (https://"));
+        assert_eq!(CatalogSource::parse(""), None);
+    }
+
+    #[test]
+    fn utc_dates_are_calendar_dates() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert_eq!(utc_date(UNIX_EPOCH), "1970-01-01");
+        assert_eq!(utc_date(UNIX_EPOCH + Duration::from_secs(951_782_400)), "2000-02-29");
+        assert_eq!(utc_date(UNIX_EPOCH + Duration::from_secs(1_797_292_800)), "2026-12-15");
+    }
+
+    #[test]
+    fn freshness_follows_the_file_age() {
+        let dir = std::env::temp_dir().join(format!("strdust_fresh_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x");
+        assert!(!is_fresh(&f, STRCHIVE_RECHECK), "a missing file is not fresh");
+        std::fs::write(&f, "x").unwrap();
+        assert!(is_fresh(&f, STRCHIVE_RECHECK));
+        assert!(!is_fresh(&f, std::time::Duration::ZERO));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires network access to GitHub - set TEST_PATHOGENIC_NETWORK=1 to enable"]
+    fn strchive_latest_release_is_downloaded_once() {
+        if std::env::var("TEST_PATHOGENIC_NETWORK").is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("strdust_strchive_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cache, source) = (dir.join(STRCHIVE_CACHE_NAME), dir.join("source"));
+        let first = update_strchive(&cache, &source, None).expect("download");
+        assert!(first.release.starts_with('v'), "a release tag: {}", first.release);
+        assert!(looks_like_bed(&std::fs::read_to_string(&cache).unwrap()));
+        assert_eq!(
+            CatalogSource::parse(&std::fs::read_to_string(&source).unwrap()),
+            Some(first.clone())
+        );
+        // the same release is not downloaded again
+        std::fs::write(&cache, "chr1\t1\t2\n").unwrap();
+        let second = update_strchive(&cache, &source, Some(&first)).expect("recheck");
+        assert_eq!(second.release, first.release);
+        assert_eq!(std::fs::read_to_string(&cache).unwrap(), "chr1\t1\t2\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_pathogenic_cache_functionality() {
         use std::time::{Duration, SystemTime};
 
@@ -586,7 +779,7 @@ chr19	45770205	45770266	CAG	ATXN1_CAG_61"#;
         let _ = std::fs::remove_dir_all(&temp_dir); // Clean up any previous test runs
         std::fs::create_dir_all(&temp_dir).expect("Failed to create test cache dir");
 
-        let cache_file = temp_dir.join("STRchive-disease-loci.hg38.TRGT.bed");
+        let cache_file = temp_dir.join("STRchive-disease-loci.hg38.longTR.bed");
 
         // Write mock cache data
         std::fs::write(&cache_file, MOCK_STRCHIVE_DATA).expect("Failed to write test cache file");
@@ -714,7 +907,7 @@ chr19	45770205	45770266	CAG	ATXN1_CAG_61"#;
 
         // Clear any existing cache to test download functionality
         let cache_dir = crate::utils::cache_dir().join("strdust");
-        let cache_file = cache_dir.join("STRchive-disease-loci.hg38.TRGT.bed");
+        let cache_file = cache_dir.join("STRchive-disease-loci.hg38.longTR.bed");
         let _ = std::fs::remove_file(&cache_file);
 
         // This should trigger a download
