@@ -818,10 +818,10 @@ pub fn write_vcf_header(args: &Cli) {
         r#"##INFO=<ID=IMPRECISE_LENGTH,Number=0,Type=Flag,Description="A called allele has a wide read-length spread (coefficient of variation > 0.2); the reported consensus length may not be representative">"#
     );
     println!(
-        r#"##INFO=<ID=DISCORDANT_LENGTH,Number=0,Type=Flag,Description="With --phasing both: the reported Ward call and the DBSCAN call differ by more than 2x on the longer allele; see DBSCAN_RB (QC only, fires liberally)">"#
+        r#"##INFO=<ID=DISCORDANT_LENGTH,Number=0,Type=Flag,Description="With --unphased both: the reported Ward call and the DBSCAN call differ by more than 2x on the longer allele; see DBSCAN_RB (QC only, fires liberally)">"#
     );
     println!(
-        r#"##INFO=<ID=DBSCAN_RB,Number=2,Type=Integer,Description="With --phasing both: DBSCAN allele lengths relative to reference, reported when DISCORDANT_LENGTH is set">"#
+        r#"##INFO=<ID=DBSCAN_RB,Number=2,Type=Integer,Description="With --unphased both: DBSCAN allele lengths relative to reference, reported when DISCORDANT_LENGTH is set">"#
     );
     println!(
         r#"##INFO=<ID=UNSPANNED_EXPANSION,Number=1,Type=Integer,Description="Number of reads ending in a large clip at the repeat that point to an allele the call does not contain: at a no-call, at an allele reported unresolved (e.g. 0|.) for lack of spanning reads, or more than 200 bp past the allele called for them, which is then likely too short">"#

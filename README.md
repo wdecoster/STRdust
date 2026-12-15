@@ -1,10 +1,10 @@
 # STRdust
 
-STRdust is a tandem repeat genotyper for long reads. It reports the length and sequence of each repeat allele in VCF format.
+STRdust is a tandem repeat genotyper for long reads (ONT and PacBio HiFi). It reports the length and sequence of each repeat allele in VCF format.
 
-STRdust was developed while investigating the [pathogenic GOLGA8A repeat expansion](https://www.nature.com/articles/s41588-026-02537-7), and finding expansions remains its priority, including flagging those too long for the reads to span. It also measures ordinary repeats accurately: on 42,402 loci in HG002 (ONT R10, phased), 97.15% of calls had the exact length and 96.57% the exact sequence. The [living TR benchmark dashboard](https://wdecoster.github.io/gigabaseorgigabyte/trbench/) follows each new release of the tested genotypers on nanopore data.
+STRdust was developed while investigating the [pathogenic GOLGA8A repeat expansion](https://www.nature.com/articles/s41588-026-02537-7), and finding expansions remains its priority, including flagging those too long for the reads to span. It also measures ordinary repeats accurately: on 42,402 loci in HG002 (ONT R10, phased), 97.15% of calls had the exact length and 96.57% the exact sequence. The [living TR benchmark dashboard](https://wdecoster.github.io/gigabaseorgigabyte/trbench/) follows each new release of the tested genotypers on nanopore data; more measurements are in [docs/benchmarks.md](docs/benchmarks.md).
 
-**Contents:** [Installation](#installation) · [Quick start](#quick-start) · [Arguments](#all-arguments) · [Input and modes](#input-and-modes) · [Output](#output) · [Tuning](#tuning-and-hardcoded-parameters) · [Citation](#citation)
+**Contents:** [Installation](#installation) · [Quick start](#quick-start) · [Catalogs](#catalogs) · [Choosing options](#choosing-options) · [Output](#output) · [Interpreting results](#interpreting-results) · [Arguments](#all-arguments) · [Further documentation](#further-documentation) · [Citation](#citation)
 
 ## Installation
 
@@ -20,245 +20,184 @@ cargo build --release
 
 ## Quick start
 
-```bash
-STRdust -r chr7:154654404-154654432 reference.fa sample.cram > sample.vcf
-STRdust --pathogenic reference.fa sample.cram | bgzip > sample.vcf.gz
-STRdust -R targets.bed --haploid chrX,chrY reference.fa male_sample.cram | bgzip > repeats.vcf.gz
-STRdust --unphased ward -R targets.bed reference.fa unphased_sample.cram | bgzip > repeats.vcf.gz
-```
-
-The `test_data` directory has a small example dataset:
+STRdust takes an indexed reference FASTA and an indexed BAM or CRAM (local path or URL). It writes the VCF to stdout and its log to stderr.
 
 ```bash
-STRdust -r chr7:154654404-154654432 test_data/chr7.fa.gz test_data/small-test-phased.bam > small-test-phased.vcf
+# Reads phased with HP tags (WhatsHap, HiPhase, longphase, ...): the default
+STRdust -R catalog.bed -t 8 reference.fa sample.cram | bgzip > sample.vcf.gz
+
+# Reads not phased
+STRdust -R catalog.bed -t 8 --unphased ward reference.fa sample.cram | bgzip > sample.vcf.gz
+
+# Known pathogenic repeats (STRchive, GRCh38), with the sex chromosomes inferred from depth
+STRdust --pathogenic --haploid infer reference.fa sample.cram | bgzip > sample.vcf.gz
+
+# A single locus (1-based, inclusive)
+STRdust -r chr7:154654404-154654432 reference.fa sample.cram
 ```
 
-## All arguments
+The `test_data` directory has a small example:
 
-```text
-    STRdust [OPTIONS] <FASTA> <BAM>
-
-ARGS:
-    <FASTA>    reference genome used for alignment
-    <BAM>      bam/cram file to call STRs in (local path or URL)
-
-SPECIFY ONE OF:
-    -r, --region <REGION>              region string to genotype expansion in (format: chr:start-end, 1-based inclusive)
-    -R, --region-file <REGION_FILE>    Bed file with region(s) to genotype expansion(s) in (supports .bed and .bed.gz)
-        --pathogenic                   Genotype the pathogenic STRs from STRchive
-
-OPTIONS:
-    -m, --minlen <MINLEN>              minimal length of an insertion at the junction to count towards the allele [default: 4]
-        --priority <PRIORITY>          'expanded', 'sensitive', 'balanced' or 'precise' [default: sensitive]
-    -s, --support <SUPPORT>            minimal number of supporting reads per haplotype [default: 3]
-        --mapq <MAPQ>                  minimum mapping quality of a read to be used [default: 10]
-    -t, --threads <THREADS>            Number of parallel threads to use [default: 1]
-        --sample <SAMPLE>              Sample name to use in VCF header, if not provided, the bam file name is used
-        --somatic                      Print information on somatic variability
-        --unphased <STRATEGY>          Reads are not phased: cluster them with 'ward', 'dbscan' or 'both'
-                                       ward: length-weighted Levenshtein — the general choice
-                                       dbscan: k-mer composition — for alleles differing in motif, not length
-                                       both: run both, report Ward, flag discordance (QC for complicated regions)
-        --consensus-reads              Maximum number of reads to use to build the consensus sequence [default: 20]
-        --max-number-reads             Max number of reads to extract per locus for genotyping (-1 for all reads) [default: 60]
-        --max-locus <MAX_LOCUS>        Maximum locus size to consider; larger intervals are filtered out
-        --min-haplotype-fraction <F>   Minimum fraction of reads for a cluster to be a haplotype (only with --unphased) [default: 0.1]
-        --haploid <HAPLOID>            comma-separated list of haploid (sex) chromosomes, or 'infer' to decide from the depth of chrX and chrY relative to the autosomes (takes seconds)
-        --alignment-all                Always use full alignment (disable fast reference check via CIGAR)
-        --mode <MODE>                  How to recover the repeat sequence from a read: 'fast' or 'sensitive' [default: fast]
-        --fast-flank <FAST_FLANK>      How far outside the interval an insertion still counts, with --mode fast [default: 20]
-        --sorted                       Sort output by chrom, start and end
-        --debug                        Debug mode
-    -h, --help                         Print help information
-    -V, --version                      Print version information
+```bash
+STRdust -r chr7:154654404-154654432 test_data/chr7.fa.gz test_data/small-test-phased.bam
 ```
 
-Some general notes:
+## Catalogs
 
-- BED files can be plain text or gzipped (`.bed` or `.bed.gz`).
-- `--pathogenic` genotypes the pathogenic repeats from STRchive, currently for GRCh38 only.
-- Fewer `--consensus-reads` is faster, but the consensus is then built from a random subset of reads. With somatic length variation, a small subset may not represent the true repeat length.
+`-R` takes a BED file (plain or gzipped) with the repeat intervals in its first three columns, 0-based as usual for BED. Chromosome names must match the reference. Commonly used catalogs:
 
-## Input and modes
+- [STRchive](https://github.com/dashnowlab/STRchive): the known disease loci. This is what `--pathogenic` uses.
+- [adotto](https://github.com/ACEnglish/adotto): a genome-wide catalog, also used by the GIAB tandem repeat benchmark.
+- [TRExplorer](https://github.com/broadinstitute/tandem-repeat-catalog): a genome-wide catalog of several million loci.
 
-### Phased reads (default)
+The VCF's `ID` column gets the locus name where the catalog has one: from column 5 in STRchive BED files (e.g. `HD_HTT`), or `ID=` in column 4 of TRGT catalogs. Otherwise it is `.`.
 
-Without `--unphased`, reads are assigned to haplotypes by their `HP` tag (as written by WhatsHap, HiPhase, longphase, ...), and each haplotype is genotyped from its own reads.
+`--pathogenic` downloads the STRchive catalog from GitHub and caches it for 7 days (under `$XDG_CACHE_HOME/strdust` or `~/.cache/strdust`). That needs internet access, and the catalog can change between runs. On offline compute nodes, or for a cohort that should use one fixed catalog, download the [STRchive BED](https://github.com/dashnowlab/STRchive/tree/main/data/catalogs) once and pass it with `-R`.
 
-- **Phase sets.** `HP` values only compare within one phase set (`PS` tag). Near a phase block boundary, a locus is genotyped with the phase set most of its tagged reads carry, and reads from another phase set count as untagged. Tagged reads without a `PS` keep their `HP`.
-- **Too few tagged reads** (`UNPHASED_FALLBACK`). Where `HP=1` or `HP=2` has fewer than `--support` reads, typically in runs of homozygosity and gaps between phase blocks, all reads are split into two alleles as with `--unphased ward`. The genotype is then unphased (`0/1`, no `PS`).
-- **Unusually many untagged reads** (`UNTAGGED_FALLBACK`). A locus is also split this way when its share of untagged reads is at least twice the sample's share (and 15 points above it), and at least `--support` untagged reads point to an allele longer than both phased ones. This is what an expansion looks like when its reads are clipped too short to be phased, as at C9orf72.
-- A haplotype whose reads end in a clip at the repeat is reported as a half-call (`0|.`), see [Expansions longer than the reads](#expansions-longer-than-the-reads). A locus where both haplotypes have enough tagged reads, but too few of one span the repeat, stays a no-call.
+## Choosing options
 
-### Unphased reads (`--unphased`)
-
-With `--unphased`, STRdust splits the reads into at most two alleles before building the consensus:
-
-| Strategy | Groups reads by | Strengths and weaknesses |
-|---|---|---|
-| `ward` | Ward clustering on a length-weighted Levenshtein distance, so mostly by length | Robust where alleles differ mainly in length, the common case. Can split one length-variable expansion over several length bins. |
-| `dbscan` (experimental) | DBSCAN on k-mer composition, so by motif rather than length | Keeps a length-variable expansion together as one allele, but needs the two alleles to differ in composition. The two largest clusters become the alleles; the total is reported in `NCLUSTERS` (above 2 means a complex locus). |
-| `both` (QC) | Both of the above | Reports the `ward` call, and raises `DISCORDANT_LENGTH` with the DBSCAN lengths in `DBSCAN_RB` where the two differ more than 2x on the longer allele. Flags liberally, as a worklist for review. |
-
-Reads left out of both alleles that are much longer surface through `EXPANSION_OUTLIER`.
-
-### How the repeat is read: `--mode`
-
-| | `fast` (default) | `sensitive` |
-|---|---|---|
-| Method | Cuts the allele out of the existing alignment, by walking the CIGAR across the repeat | Realigns every read with minimap2 to a reference with the repeat removed; the unaligned part is the allele |
-| Speed | 2,000 loci in 7 s of CPU | The same loci in 1,016 s |
-| Accuracy (GIAB HG002, 50,000 loci, exact length) | 85.0% | 81.4% |
-| Best at | Repeats the reads span | Reads whose alignment clipped or misplaced the repeat |
-
-Details of `fast`:
-
-- Aligners place a large insertion inconsistently, often tens of bases away from the annotated repeat. Insertions of at least 3 bases within `--fast-flank` bases of the interval therefore count towards the allele. Deletions need no such tolerance, since a deletion that belongs to the repeat overlaps the interval.
-- A read is dropped when it does not span the locus, when its alignment is clipped within 100 bases of the repeat (the clipped bases may be the expansion), or when the repeat is deleted from it entirely. If that leaves a haplotype with too few reads, the locus falls back to `sensitive`.
-
-### Fast reference check (`QUICKREF`)
-
-Every read overlapping a locus is first checked from its CIGAR. If **all** reads show no net length difference (up to 3 bases with `--priority expanded`), the locus is called `0|0` straight away and flagged `QUICKREF`. This fires on about 4% of loci and is right about 99% of the time. `--alignment-all` turns it off.
-
-### Choosing a genotype priority
-
-`--priority` decides when an allele is reported as reference.
-
-| `--priority` | An allele is reference when | Lengths (`RB`, `FRB`, `MRL`) |
-|---|---|---|
-| `sensitive` (default since v1.6.0) | its sequence is identical to the reference, so SNVs and interruptions in the repeat are reported | identical under these three |
-| `balanced` | its length is within 2% of the reference | identical under these three |
-| `precise` | its length is within 5% of the reference | identical under these three |
-| `expanded` | all reads are within 3 bases of the reference length, checked before genotyping (see QUICKREF) | can differ: such loci get `RB`/`MRL` `0` and `SUP`/`SC` `.` |
-
-On HG002 (ONT R10, phased, 42,402 loci, compared with the T2T Q100 assembly):
-
-| `--priority` | exact length | exact sequence | exact sequence, VNTR |
-|---|---|---|---|
-| `sensitive` | 97.15% | 96.57% | 98.11% |
-| `balanced` | 97.15% | 91.88% | 92.65% |
-
-`balanced` and `precise` absorb small consensus errors, but also real SNVs in longer repeats. Use them if only length changes should count as variants. Since v1.6.0, two non-reference alleles are reported as one (`1|1`) only when their sequences are identical.
-
-`expanded` changes which loci are genotyped: on 50,000 loci it skips genotyping at 18,078 loci instead of 2,059, cutting CPU by 15% with slightly better overall concordance. The price is resolution below about 3 bases (exact concordance for 1-10 bp variants drops from 57.4% to 52.0%); long expansions are unaffected. Use it when the question is "is there an expansion here" rather than "exactly how long is this allele".
-
-These figures come from one sample and chemistry: the ordering should hold, the exact numbers may not.
-
-### Memory use
-
-With a CRAM, memory depends mostly on the number of threads, not on the size of the catalog. Each thread's CRAM reader keeps up to two chromosomes of the reference in memory (up to about 0.5 GB with GRCh38). Count on about **0.5 GB per thread with a CRAM** (8 GB for `-t 16`), plus the reads being genotyped. With a BAM, a thread uses a few tens of MB.
-
-Measured on a 30x ONT CRAM: the 429,000 TRExplorer loci of chr1 peaked at 2.7 GB with `-t 4` and 7.4 GB with `-t 16`; the whole catalog (5.3 million loci) at 9.6 GB with `-t 16`. Memory did not grow with the number of loci.
-
-STRdust uses jemalloc as its memory allocator. Without it, the static Linux binary uses musl's allocator, which lets only one thread allocate at a time: the chr1 run took 610 s with `-t 16` against 143 s with jemalloc. Building with `--no-default-features` falls back to the system allocator.
+- **Phased or not.** By default, reads are assigned to haplotypes by their `HP` tag. Loci where the tags give too few reads for a haplotype are split by clustering instead, and flagged ([details](docs/output.md#phased-input)). Without phasing, use `--unphased`:
+  - `ward` is the general choice: it separates alleles mostly by length.
+  - `dbscan` (experimental) separates alleles by motif composition, and keeps a length-variable expansion together.
+  - `both` reports `ward`, and flags loci where `dbscan` disagrees more than 2x, as a worklist for review.
+- **`--priority`** decides when an allele is reported as reference. It changes `GT`, not the lengths, except for `expanded`.
+  - `sensitive` (default): only when its sequence equals the reference, so SNVs and interruptions inside the repeat are reported.
+  - `balanced` / `precise`: when its length is within 2% / 5% of the reference. Use these if only length changes should count as variants.
+  - `expanded`: loci whose reads are all within 3 bases of the reference length are called reference without genotyping. Faster, and fine for finding expansions, but it loses resolution below about 3 bases.
+- **`--mode`** decides how the repeat is read from a read. `fast` (default) cuts it out of the existing alignment, and falls back to `sensitive` where reads clip near the repeat. `sensitive` realigns every read, which is over 100x slower. See [docs/methods.md](docs/methods.md#reading-the-repeat-from-a-read---mode).
+- **`--haploid`**: for a male sample, `--haploid chrX,chrY`, or `--haploid infer` to decide from depth.
+- **`-t`**: threads. With a CRAM, count on about 0.5 GB of memory per thread (8 GB for `-t 16`); with a BAM, much less. See [memory use](docs/benchmarks.md#memory-use).
+- **`--support`** (default 3): reads needed per allele. `--support 1` calls more expansions with few reads, at the cost of more false calls.
+- **`--mapq`** (default 10): lower it, down to 0, to keep ambiguously mapped reads in segmental duplications.
 
 ## Output
 
-STRdust writes one VCF per sample, with the consensus sequence of each allele in `ALT`. The `ID` column holds the locus name when the catalog has one: `--pathogenic`, STRchive BED files (column 5, e.g. `HD_HTT`) and TRGT catalogs (`ID=` in column 4). Other BED files, such as adotto, give `.`.
+One VCF per sample. `POS`, `END` and `REF` come from the catalog interval, so every sample gets the same records; `ALT` holds the consensus sequence of each allele. Read the lengths from `RB`, `FRB` or `MRL`: `ALT` can include bases just outside the interval, and `bcftools norm` moves most records ([details](docs/output.md#how-a-record-represents-the-repeat)).
 
-### FORMAT fields
+**FORMAT fields**
 
 | Field | Content |
 |---|---|
-| `GT` | Genotype. `\|` only for reads phased by an external tool; clustered alleles are written `/` |
+| `GT` | Genotype. `\|` when a phase set (`PS`) is known; `/` for alleles from clustering |
 | `RB` | Length of each allele relative to the reference, in bases |
 | `FRB` | Full length of each allele, in bases |
-| `MRL` | Median read length of each allele, relative to the reference. More robust to a long tail of reads than `RB`; a difference between them points to a skewed read distribution |
+| `MRL` | Median read length of each allele, relative to the reference: more robust to a long tail of reads than `RB` |
 | `SUP` | Supporting reads per allele |
-| `SC` | Cost of aligning the consensus back to the graph of its reads; 0 is a perfect fit, higher points to sequencing errors or somatic variation |
-| `MOT` | Repeat units of each allele, see [below](#repeat-units-mot-lps-lpsm) |
-| `LPS`, `LPSM` | Longest pure segment of each allele and its unit, see [below](#repeat-units-mot-lps-lpsm) |
+| `SC` | Cost of aligning the consensus back to its reads; 0 is a perfect fit |
+| `MOT` | Repeat units of each allele, found in its own sequence (e.g. `AAGGG` at RFC1): up to three, joined by `/` |
+| `LPS`, `LPSM` | Longest pure segment of each allele, in bases, and its unit |
 | `PS` | Phase set |
 
-Two alleles whose consensus lengths differ by at most 2 bp, but whose median read lengths are equal, are reported as one. In ONT homopolymers and short repeats, a consensus easily runs a base longer or shorter than most of its reads, which would otherwise turn a homozygous locus into a 1-2 bp heterozygous call.
-
-### INFO fields
+**INFO fields**
 
 | Field | Content |
 |---|---|
 | `END` | End of the repeat interval |
 | `STDEV` | Standard deviation of the read lengths per allele |
-| `SEQS` | Sequences of the individual reads (with `--somatic`) |
-| `QUICKREF` | Called reference by the [fast reference check](#fast-reference-check-quickref) |
-| `EXPANSION_OUTLIER` | At least 2 reads are more than 2x longer than the longer allele: a larger expansion missed by both alleles. Their sequences are in `OUTLIERS` |
-| `IMPRECISE_LENGTH` | The reads of an allele vary widely in length (coefficient of variation above 0.2): compare `RB` with `MRL` and treat the length with caution |
-| `UNSPANNED_EXPANSION`, `UNSPANNED_LEN` | Reads clipped at the repeat point to an allele longer than the reads, see [below](#expansions-longer-than-the-reads) |
-| `UNPHASED_FALLBACK`, `UNTAGGED_FALLBACK` | Phased input, but this locus was split by clustering, see [Phased reads](#phased-reads-default) |
+| `QUICKREF` | Called reference from the alignments alone, without genotyping |
+| `EXPANSION_OUTLIER` | At least 2 reads are more than 2x longer than the longer allele |
+| `OUTLIERS` | Sequences of the reads behind `EXPANSION_OUTLIER` |
+| `IMPRECISE_LENGTH` | The reads of an allele vary widely in length (coefficient of variation above 0.2) |
+| `UNSPANNED_EXPANSION` | Number of reads clipped at the repeat that point to an allele longer than the reads |
+| `UNSPANNED_LEN` | Median and maximum length of those clips |
+| `UNPHASED_FALLBACK`, `UNTAGGED_FALLBACK` | Phased input, but this locus was split by clustering |
 | `NCLUSTERS` | Number of DBSCAN clusters (`--unphased dbscan`) |
 | `CLUSTERFAILURE` | No cluster could be formed from unphased reads; reported as homozygous |
-| `DISCORDANT_LENGTH`, `DBSCAN_RB` | Ward and DBSCAN disagree (`--unphased both`) |
+| `DISCORDANT_LENGTH`, `DBSCAN_RB` | Ward and DBSCAN disagree (`--unphased both`), with the DBSCAN lengths |
+| `SEQS` | Sequences of the individual reads (with `--somatic`) |
 
-`EXPANSION_OUTLIER` and `IMPRECISE_LENGTH` are checked wherever reads are split by clustering. For `EXPANSION_OUTLIER`, a phased run also counts both haplotypes and untagged reads, which can carry a long allele that lost its tags.
-
-### Repeat units: MOT, LPS, LPSM
-
-`MOT` lists the repeat units of each allele as found in its own sequence, not taken from the catalog: at RFC1, for example, the benign `AAAAG` or the pathogenic `AAGGG`.
-
-- Up to three units, strongest first, joined by `/`: a motif switch (`AAGGG/AAAAG`), interruptions (`CAG/CAA`), or a repeat of another period elsewhere in the allele (`CCTT/CT`).
-- Periods from 1 to 100 are searched, and smaller periods are preferred over their multiples. Copies of a long unit that differ in a few bases, as in a VNTR, count as one unit.
-- Codon repeats with a degenerate base, such as polyalanine's `GCN`, list their common codons (`GCC/GCT`).
-- Units are written in the rotation of the reference repeat, so all alleles and samples at a locus agree. This depends on where the catalog interval starts, and may be `AGC` rather than `CAG` at HTT.
-- `.` when no tandem repeat is found, which happens for about a quarter of the padded and often impure adotto intervals. Where a unit was found, it agreed with adotto's annotation for 74% of intervals.
-
-`LPS` is the *longest pure segment*: the length in bases of the longest run of whole copies of one unit without any interruption. `LPSM` is that unit. Danzi et al. (bioRxiv 2025.01.06.631535) found it the strongest population-level predictor of pathogenic repeat loci. A single copy counts as a run, so for a VNTR whose copies all differ slightly, LPS is one or two copies long. ONT and HiFi data of the same sample gave the same LPS for 96-98% of alleles with a unit of 2 bp or more, but for only 43% of homopolymers: treat the LPS of a 1 bp unit from ONT data as approximate.
-
-### Expansions longer than the reads
-
-STRdust measures allele lengths only from reads that span the repeat. Reads that end in a clip of at least 100 bp within 100 bp of the repeat are the signature of an allele too long to span. When at least `--support` of them point to an allele the call does not contain, the locus gets `UNSPANNED_EXPANSION=<number of reads>` and `UNSPANNED_LEN=<median>,<max>` clip length, comparable to `FRB`. A clip is a lower bound: the median is a conservative size, and the maximum the tightest bound (but one stray clip can inflate it).
-
-This happens in four situations:
-
-| Situation | Reported as |
-|---|---|
-| No-call: no allele could be measured | The no-call with the flag, counting every clipped read |
-| *Phased:* one haplotype has fewer than `--support` spanning reads, but clipped reads | `0\|.` or `1\|.`: the other haplotype is still called. The unresolved allele's `RB`, `FRB` and `MRL` are `.` |
-| *Unphased:* all spanning reads form one cluster, and at least `--support` clips are more than 200 bp longer than it | `0/.` or `1/.` |
-| Complete call, but at least `--support` reads clip more than 200 bp past their allele | The genotype with the flag: the called length is likely an underestimate, since reads that span a long expansion favour its shorter molecules |
-
-A read split by the aligner at the repeat, whose supplementary alignment (`SA` tag) continues on the far side, did cross it: its allele length is estimated from the read bases between the two alignments instead, and it counts only if that is at least 100 bp longer than the reference.
-
-A flagged locus is a candidate large expansion; longer reads or targeted sequencing are needed to size it. On HG002, unphased calls changed this way had mostly missed a second allele of several kb.
-
-### How a record represents the repeat
-
-A STRdust record describes one catalog interval, not a minimal variant:
-
-- `POS`, `END` and `REF` always come from the catalog interval, so every sample gets the same coordinates and can be joined across a cohort.
-- `REF` and `ALT` hold the **whole repeat sequence**. `bcftools norm` will realign most records and move them, breaking the join back to the catalog: compare with a truth set on unnormalised records, or normalise both sides.
-- `ALT` can include bases just **outside** `[POS, END]`, because indels the aligner placed near the interval are counted. The length is right, but reconstructing haplotypes from `ALT` (`bcftools consensus`) can place those bases a few tens of bases off. Read lengths from `RB`, `FRB` and `MRL`.
-- `GT` uses `|` only for reads phased by an external tool, together with `PS`. Clustered alleles (`--unphased`, or `UNPHASED_FALLBACK` loci) are written `1/2`, and so are `QUICKREF` loci (`0/0`), which never fetch reads.
-
-### Example output
-
-The header is left out; its fields are described above.
+Every field is described in full in [docs/output.md](docs/output.md). An example record, from the test command above:
 
 ```text
-#CHROM  POS     ID      REF     ALT     QUAL    FILTER  INFO    FORMAT  small-test-phased
-chr7    153857298       .       ATGTGTCCTTAGAACTCAAAGGTTTTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCAGCATGTGTATATAAAATTGCTGGTGCTAG   ATGTGTCCTTAGAACTCAAAGGTTTTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCAGCATGTGTATATAAAATTGCTGGTGCTAG,ATGTGTCCTTAGAACTCAAAGGTTTTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCAGCATGTGTATATAAAATTGCTGGTGCTAG       .       .       END=153857390;STDEV=5,4 GT:RB:FRB:MRL:SUP:SC:MOT:LPS:LPSM:PS 1|2:-2,8:91,101:-2,6:12,7:0,0:TC,TC:36,46:TC,TC:153459686
-chr7    154408769       .       TTTTTTTTTTTTCTGACCTTGAATCATTTATTTATAT   TTTTTTTTTTCTGACCTTGAATCATTTATTTATAT     .       .       IMPRECISE_LENGTH;END=154408805;STDEV=8,2        GT:RB:FRB:MRL:SUP:SC:MOT:LPS:LPSM:PS    1|1:-2,-2:35,35:-2,-2:16,9:0,0:.,.:.,.:.,.:154171673
+#CHROM  POS        ID  REF                            ALT                                INFO                     FORMAT                                small-test-phased
+chr7    154654404  .   TCTTTCTTTCTTTCTTTCTTTCTTTCTTT  TCTATCTATC…TTTCTTT,TCTATCTATC…   END=154654432;STDEV=2,3  GT:RB:FRB:MRL:SUP:SC:MOT:LPS:LPSM:PS  1|2:52,48:81,77:52,46:10,11:0,2:TCCT/TCTT/TCTA,TCCT/TCTT/TCTA:40,40:TCCT,TCCT:154171673
 ```
 
-## Tuning and hardcoded parameters
+(`QUAL` and `FILTER`, both `.`, and most of the `ALT` sequences left out.) Both alleles are about 50 bases longer than the reference (`RB` 52 and 48) and seen in 10 and 11 reads, with `TCCT` as their longest pure unit where the reference has `TCTT`.
 
-Maximising sensitivity for pathogenic expansions is a priority, and several heuristics behind it are **hardcoded constants** rather than options: an option is only worth having if users can tell how to tune it. Each is a documented constant in the source, and can be promoted to an option if cohort experience shows a need:
+## Interpreting results
 
-| Parameter | Value | Source | Tuning |
-|---|---|---|---|
-| `EXPANSION_OUTLIER` min reads / ratio | ≥ 2 reads, > 2x longer allele | `src/genotype.rs` | Lower for more sensitivity to few-read expansions, at the cost of more artifact flags |
-| `IMPRECISE_LENGTH` length CV | > 0.2 | `src/consensus.rs` | Lower flags more loci; raise to flag only the most spread-out |
-| `UNSPANNED_EXPANSION` minimum clip | ≥ 100 bp, within 100 bp of the repeat | `src/parse_bam.rs` | Lower to catch expansions only slightly longer than the reads, at the cost of flagging aligner clipping noise |
-| `UNSPANNED_EXPANSION` margin | clip > called allele + 200 bp | `src/genotype.rs` | Lower to flag next to a called allele (and leave unphased second alleles unresolved) more readily, at the cost of turning correct homozygous expansion calls into half-calls |
-| `DISCORDANT_LENGTH` ratio | > 2x longer allele | `src/genotype.rs` | Lower to surface smaller Ward/DBSCAN disagreements |
-| DBSCAN radius (`eps`) | 0.4 | `src/phase_insertions.rs` | Smaller: more clusters and reads dropped to noise, can undercall length-variable expansions. Larger: can merge distinct alleles. Adjust in ±0.1 steps and watch `NCLUSTERS` |
-| DBSCAN length weight | 0.3 | `src/phase_insertions.rs` | Lower: composition dominates. Higher: length matters more, behaving more like `ward` |
-| `FLANK_MIN_INDEL` (`--mode fast`) | 3 bases | `src/parse_bam.rs` | Smallest flanking insertion counted towards the allele. Lower lets alignment noise move lengths; higher misses small boundary indels. 3 to 10 performed within noise |
-| `CLIP_SEARCH` (`--mode fast`) | 100 bases | `src/parse_bam.rs` | How close a clip must be for a read to be dropped. Raising it sends more loci to `sensitive` (the safe direction); lowering it risks a reference-length allele for a read clipped through an expansion |
+- **A half-call (`0|.`, `1/.`) with `UNSPANNED_EXPANSION`:** one allele is longer than the reads that cover it. `UNSPANNED_LEN` gives a lower bound for its length: the median is conservative, the maximum can be inflated by one stray clip. Longer reads or targeted sequencing are needed to size it.
+- **A no-call with `UNSPANNED_EXPANSION`:** no read spanned the locus, but clipped reads point to a long allele: a candidate expansion.
+- **A complete call with `UNSPANNED_EXPANSION`:** reads clip more than 200 bp past the allele called for them, so the called length is likely an underestimate.
+- **`EXPANSION_OUTLIER`:** a few reads carry a much longer allele than either one called. Inspect them (`OUTLIERS`); this can be a large or mosaic expansion.
+- **`IMPRECISE_LENGTH`:** the allele's reads spread widely in length, as with somatic instability. Compare `RB` with `MRL`, and treat the length as approximate.
+- **`DISCORDANT_LENGTH`:** the two clustering methods disagree; review the locus manually.
+- **`UNPHASED_FALLBACK` / `UNTAGGED_FALLBACK`:** a valid call, but unphased. `UNTAGGED_FALLBACK` marks loci where unusually many untagged reads carry a long allele, as when an expansion's reads are clipped too short to be phased (e.g. at C9orf72).
+- **`QUICKREF`:** every read matched the reference length: homozygous reference.
+- **`LPS` of a 1 bp unit from ONT data:** approximate, because of ONT's homopolymer length errors.
+
+## All arguments
+
+Output of `STRdust -h` (v1.7.0), with some descriptions shortened; `STRdust --help` gives the full ones.
+
+```text
+Usage: STRdust [OPTIONS] <FASTA> <BAM>
+
+Arguments:
+  <FASTA>  reference genome
+  <BAM>    BAM or CRAM file to call STRs in
+
+Options:
+  -r, --region <REGION>
+          Region string to genotype expansion in (format: chr:start-end)
+  -R, --region-file <REGION_FILE>
+          Bed file with region(s) to genotype expansion(s) in
+      --pathogenic
+          Genotype the pathogenic STRs from STRchive
+  -m, --minlen <MINLEN>
+          Minimal length of an insertion at the repeat junction for it to count towards the allele (inclusive). Only used with --mode sensitive [default: 4]
+  -s, --support <SUPPORT>
+          minimal number of supporting reads per haplotype [default: 3]
+      --priority <PRIORITY>
+          What to prioritise when deciding whether an allele counts as reference [default: sensitive] [possible values: expanded, sensitive, balanced, precise]
+      --mapq <MAPQ>
+          Minimum mapping quality of a read to be used. Lower it (down to 0) to keep ambiguously mapped reads, which matters in segmental duplications [default: 10]
+  -t, --threads <THREADS>
+          Number of parallel threads to use [default: 1]
+      --sample <SAMPLE>
+          Sample name to use in VCF header, if not provided, the bam file name is used
+      --somatic
+          Print information on somatic variability
+      --unphased <STRATEGY>
+          Reads are not phased: split them into haplotypes with the given strategy [possible values: ward, dbscan, both]
+      --min-haplotype-fraction <MIN_HAPLOTYPE_FRACTION>
+          Minimum fraction of reads required for a cluster to be considered a haplotype (only with --unphased) [default: 0.1]
+      --haploid <HAPLOID>
+          comma-separated list of haploid (sex) chromosomes, or 'infer' to decide from the depth of chrX and chrY relative to the autosomes (takes seconds)
+      --debug
+          Debug mode
+      --sorted
+          Sort output by chrom, start and end
+      --consensus-reads <CONSENSUS_READS>
+          Max number of reads to use to generate consensus alt sequence [default: 20]
+      --max-number-reads <MAX_NUMBER_READS>
+          Max number of reads to extract per locus from the bam file for genotyping (use -1 for all reads) [default: 60]
+      --max-locus <MAX_LOCUS>
+          Maximum locus size to consider (intervals larger than this will be filtered out)
+      --alignment-all
+          Always use full alignment (disable fast reference check via CIGAR)
+      --mode <MODE>
+          How to recover the repeat sequence from a read [default: fast] [possible values: sensitive, fast]
+      --fast-flank <FAST_FLANK>
+          How far outside the annotated interval an insertion may sit and still count towards the allele with --mode fast [default: 20]
+  -h, --help
+          Print help (see more with '--help')
+  -V, --version
+          Print version
+```
+
+Fewer `--consensus-reads` is faster, but the consensus is then built from a random subset of reads, which may not represent the allele when its length varies somatically.
+
+## Further documentation
+
+- [docs/output.md](docs/output.md): every output field in detail, how phased input is handled, and how a record represents the repeat.
+- [docs/methods.md](docs/methods.md): how alleles are recovered, clustered and checked, and how expansions longer than the reads are detected.
+- [docs/benchmarks.md](docs/benchmarks.md): accuracy, speed and memory measurements.
+- [docs/tuning.md](docs/tuning.md): hardcoded parameters, and what changing them would do.
+- [CONTRIBUTING.md](CONTRIBUTING.md): development setup, tests and CI.
 
 If you have a challenging repeat expansion where the defaults do not work well, we would be happy to work with you: please [open an issue](https://github.com/wdecoster/STRdust/issues) with details.
-
-## Development
-
-Contributor setup, the development workflow, testing (including the network-dependent `TEST_PATHOGENIC_NETWORK` / `TEST_PATHOGENIC_FULL` tests), code quality standards and CI are documented in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Citation
 
